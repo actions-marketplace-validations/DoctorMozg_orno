@@ -1,7 +1,6 @@
-//! LLM transport selection: live `GenAiTransport`, optional
-//! `RecordingTransport` wrapper, `ReplayTransport` override, and the
-//! test-only escape hatch that swaps in `DummyTransport` /
-//! `ScriptedTransport` when the `test-transport` feature is active.
+//! LLM transport selection: live `GenAiTransport`, or the test-only escape
+//! hatch that swaps in `DummyTransport` / `ScriptedTransport` when the
+//! `test-transport` feature is active.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,62 +9,35 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use anyhow::{Context, Result};
 
-use orno_core::events::Redactor;
 #[cfg(any(test, feature = "test-transport"))]
 use orno_core::llm::{DummyTransport, ScriptedTransport};
-use orno_core::llm::{GenAiTransport, LlmTransport, RecordingTransport, ReplayTransport};
-use orno_core::pipeline::Pipeline;
-
-use super::{RunFlags, TransportPair};
+use orno_core::llm::{GenAiTransport, LlmTransport};
 
 /// Test-only escape hatch: when set to `dummy`, `orno run` swaps
 /// `GenAiTransport` for `DummyTransport` so integration tests can
 /// snapshot the event stream without a live API key. When set to
-/// `scripted`, tests can drive multi-turn agent + subagent loops
-/// by pre-seeding the response queue via `ORNO_TEST_SCRIPTED_TAPE`
-/// — required for record/replay coverage of subagent dispatch
-/// (Phase 6). Only honored when the `test-transport` feature is
+/// `scripted`, tests can drive multi-turn agent and subagent loops by
+/// pre-seeding the response queue via `ORNO_TEST_SCRIPTED_TAPE`.
+/// Only honored when the `test-transport` feature is
 /// enabled (or `cfg(test)` is live for in-crate unit tests); a
 /// stock `cargo install` build silently ignores the variable.
 #[cfg(any(test, feature = "test-transport"))]
 const TEST_TRANSPORT_ENV: &str = "ORNO_TEST_LLM_TRANSPORT";
 
-/// Resolve the live `LlmTransport` plus optional recording wrapper from
-/// the resolved flags and pipeline. Honors the `ORNO_TEST_LLM_TRANSPORT`
+/// Resolve the `LlmTransport` for a run. Honors the `ORNO_TEST_LLM_TRANSPORT`
 /// escape hatch (`dummy` / `scripted`) only when the `test-transport`
 /// feature is enabled (or in `cfg(test)` builds); production binaries
-/// fall straight through to `GenAiTransport`. `--replay-tape` overrides
-/// everything; `--record-tape` wraps the live transport so the post-run
-/// flush can call `flush()` directly. `--replay-tape` and `--record-tape`
-/// are mutually exclusive at the CLI layer, so the precedence here
-/// cannot conflict in practice.
-pub(super) fn build_transport(
-    flags: &RunFlags,
-    pipeline: &Pipeline,
+/// fall straight through to `GenAiTransport`.
+pub(crate) fn build_transport<'a>(
+    providers: impl IntoIterator<Item = &'a str>,
     secrets: &BTreeMap<String, String>,
-    redactor: &Arc<Redactor>,
-) -> Result<TransportPair> {
-    let base_transport: Arc<dyn LlmTransport> = match try_test_transport()? {
-        Some(t) => t,
-        None => Arc::new(
-            GenAiTransport::from_agents(&pipeline.agents, secrets)
-                .context("constructing LLM transport from pipeline agents")?,
-        ),
-    };
-
-    if let Some(path) = &flags.replay_tape {
-        let replay = ReplayTransport::load(path)
-            .with_context(|| format!("loading replay tape `{}`", path.display()))?;
-        Ok((Arc::new(replay), None))
-    } else if let Some(path) = &flags.record_tape {
-        let rec = Arc::new(
-            RecordingTransport::create(base_transport, path, redactor.clone())
-                .with_context(|| format!("creating record tape `{}`", path.display()))?,
-        );
-        Ok((rec.clone() as Arc<dyn LlmTransport>, Some(rec)))
-    } else {
-        Ok((base_transport, None))
+) -> Result<Arc<dyn LlmTransport>> {
+    if let Some(transport) = try_test_transport()? {
+        return Ok(transport);
     }
+    let transport =
+        GenAiTransport::from_providers(providers, secrets).context("constructing LLM transport")?;
+    Ok(Arc::new(transport))
 }
 
 /// Resolve the test-only `ORNO_TEST_LLM_TRANSPORT` escape hatch when
@@ -76,7 +48,7 @@ pub(super) fn build_transport(
 /// tape) surfaces as a structured anyhow error rather than a panic so
 /// the integration harness can assert on a clean message.
 #[cfg(any(test, feature = "test-transport"))]
-fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
+pub(super) fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
     let Ok(val) = std::env::var(TEST_TRANSPORT_ENV) else {
         return Ok(None);
     };
@@ -92,7 +64,14 @@ fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
                 .with_context(|| {
                     format!("parsing scripted tape `{tape_path}` as Vec<LlmResponse>")
                 })?;
-            Ok(Some(Arc::new(ScriptedTransport::new(responses))))
+            let mut transport = ScriptedTransport::new(responses);
+            if let Ok(gate) = std::env::var("ORNO_TEST_SCRIPTED_STREAM_GATE") {
+                transport = transport.with_stream_gate(gate);
+            }
+            if let Some(path) = std::env::var_os("ORNO_TEST_SCRIPTED_REQUESTS") {
+                transport = transport.with_request_sink(path.into());
+            }
+            Ok(Some(Arc::new(transport)))
         },
         _ => Ok(None),
     }
@@ -102,6 +81,6 @@ fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
 /// Always returns `None` so the live `GenAiTransport` is the only
 /// transport path a stock `cargo install` build can reach.
 #[cfg(not(any(test, feature = "test-transport")))]
-fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
+pub(super) fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
     Ok(None)
 }

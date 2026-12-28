@@ -1,157 +1,281 @@
-use super::helpers::{EchoTool, request};
-use crate::agent::Agent;
-use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
-use crate::error::LlmError;
-use crate::events::{InMemorySink, Redactor};
-use crate::llm::{LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, Usage};
+mod compile_once;
+mod sharing;
+mod stages;
+
+use crate::agent::loop_agent::{
+    AssistantTurn, HookAbort, HookContext, LoopAgent, LoopAgentConfig, LoopHooks,
+};
+use crate::agent::{Agent, AgentRequest, AgentRun, LlmCallKind};
+use crate::error::{AgentError, LlmError};
+use crate::events::{Event, InMemorySink, Redactor};
+use crate::llm::dummy::ScriptedTransport;
+use crate::llm::{
+    EndpointOverride, ImagePart, LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage,
+    OrnoChatTool, OrnoChatToolCall, RawBlock, ReasoningPart, Usage,
+};
+use crate::middleware::cache::ReportedUsage;
+use crate::middleware::pipeline::counters;
+use crate::middleware::privacy::{BlockReason, Disposition, PrivacyAction, Recognizer};
+use crate::middleware::{
+    MiddlewareConfig, MiddlewareStage, ResolvedMiddleware, StageOutcome, StageRequest,
+    StageResponse,
+};
+use crate::test_support::agent::{
+    CapturingTransport, EchoTool, QueuedOutputTool, SYNTHETIC_EMAIL, email_rule, literal_pii,
+    regex_rule, request, resolved_pii, text_response, tool_calls_response,
+};
 use crate::tool::ToolEffect;
 use async_trait::async_trait;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// Transport stub that retains an `Arc::clone` of every `LlmRequest.messages`
-/// it receives. Forces the agent loop's `Arc::make_mut` calls onto the
-/// copy-on-write path: refcount > 1 means the loop must deep-clone the
-/// history into a fresh allocation, leaving the retained clone untouched.
-struct RetainingTransport {
-    /// One entry per `complete()` call, in observation order.
-    captured: Mutex<Vec<Arc<Vec<OrnoChatMessage>>>>,
-    /// Scripted responses, popped front-to-back.
-    responses: Mutex<std::collections::VecDeque<LlmResponse>>,
+const PATTERNS: [&str; 5] = [
+    r"ticket-[0-9]{6}",
+    r"acct-[A-Z]{4}-[0-9]{4}",
+    r"token_[0-9a-f]{16}",
+    r"badge#[0-9]{5}",
+    r"ref:[A-Z]{3}[0-9]{3}",
+];
+const FIXTURE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn pattern_rules(patterns: &[&str]) -> Vec<Recognizer> {
+    patterns
+        .iter()
+        .enumerate()
+        .map(|(index, pattern)| regex_rule(&format!("pattern_{index}"), pattern))
+        .collect()
 }
 
-impl RetainingTransport {
+fn regex_policy(patterns: &[&str]) -> Arc<ResolvedMiddleware> {
+    resolved_pii(&pattern_rules(patterns))
+}
+
+/// What one request looked like on arrival, without holding its history alive.
+struct Probe {
+    history_refs: usize,
+    history_addr: usize,
+    tools: Arc<Vec<OrnoChatTool>>,
+    messages: Vec<OrnoChatMessage>,
+}
+
+struct SharingProbe {
+    responses: Mutex<VecDeque<LlmResponse>>,
+    probes: Mutex<Vec<Probe>>,
+}
+
+impl SharingProbe {
     fn new(responses: Vec<LlmResponse>) -> Self {
         Self {
-            captured: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into()),
+            probes: Mutex::new(Vec::new()),
         }
     }
 
-    fn captured(&self) -> Vec<Arc<Vec<OrnoChatMessage>>> {
-        self.captured
-            .lock()
-            .expect("RetainingTransport mutex poisoned")
-            .clone()
+    fn take(&self) -> Vec<Probe> {
+        std::mem::take(&mut *self.probes.lock().expect("SharingProbe mutex poisoned"))
     }
 }
 
 #[async_trait]
-impl LlmTransport for RetainingTransport {
+impl LlmTransport for SharingProbe {
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        // The load-bearing line: retain a strong clone of the messages
-        // Arc so the next iteration's `Arc::make_mut` cannot mutate in
-        // place. If the loop's invariant is broken (e.g., a future
-        // refactor accidentally shares the same Arc with no CoW guard),
-        // this clone would alias the loop's storage and mutations
-        // would leak across iterations.
-        self.captured
+        self.probes
             .lock()
-            .expect("RetainingTransport mutex poisoned")
-            .push(Arc::clone(&req.messages));
+            .expect("SharingProbe mutex poisoned")
+            .push(Probe {
+                history_refs: Arc::strong_count(&req.messages),
+                history_addr: Arc::as_ptr(&req.messages).addr(),
+                tools: Arc::clone(&req.tools),
+                messages: (*req.messages).clone(),
+            });
         self.responses
             .lock()
-            .expect("RetainingTransport mutex poisoned")
+            .expect("SharingProbe mutex poisoned")
             .pop_front()
             .ok_or_else(|| LlmError::Rejected("no more scripted responses".to_string()))
     }
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-iteration loop with multi-step retain+assert CoW verification"
-)]
-async fn transport_that_retains_arc_does_not_cause_deep_clone() {
-    // F-H4 invariant test: a transport that retains an Arc::clone of
-    // `LlmRequest.messages` must not corrupt the agent loop's
-    // history. The loop calls `Arc::make_mut` on every push; with
-    // refcount > 1 (because the transport held a clone), make_mut
-    // deep-clones into a fresh allocation. The retained clone stays
-    // pinned to the original (empty) vector while the loop continues
-    // to push into its own copy.
-    //
-    // Asserting that the retained Arc from the first call and the Arc
-    // received on the second call point to DIFFERENT allocations
-    // proves CoW happened. If they pointed to the same allocation,
-    // `Arc::make_mut` would have mutated in place and the retained
-    // clone would have observed the new ToolCalls/ToolResult messages
-    // — a determinism breach across iterations.
-    let sink = Arc::new(InMemorySink::new());
-    let tool = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"));
+fn echo_turns() -> Vec<LlmResponse> {
+    let call = |id| tool_calls_response(&[(id, "EchoTool", serde_json::json!({}))]);
+    vec![call("c1"), call("c2"), text_response("done")]
+}
 
-    // First response is a tool call (forces a `messages` push), second
-    // is a text answer that terminates the loop.
-    let first = LlmResponse {
-        content: String::new(),
-        finish_reason: Some("tool_calls".to_string()),
-        usage: Some(Usage {
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            total_tokens: 2,
-        }),
-        tool_calls: vec![OrnoChatToolCall {
-            call_id: "c1".into(),
-            fn_name: "EchoTool".into(),
-            fn_arguments: serde_json::json!({}),
-        }],
-    };
-    let second = LlmResponse {
-        content: "done".into(),
-        finish_reason: Some("stop".to_string()),
-        usage: Some(Usage {
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            total_tokens: 2,
-        }),
-        tool_calls: Vec::new(),
-    };
-    let transport = Arc::new(RetainingTransport::new(vec![first, second]));
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
+fn echo_agent(transport: Arc<dyn LlmTransport>) -> LoopAgent {
+    LoopAgent::new(LoopAgentConfig {
+        transport,
+        sink: Arc::new(InMemorySink::new()),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+        tools: vec![Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"))],
+    })
+}
 
+fn echo_request(middleware: Option<Arc<ResolvedMiddleware>>) -> AgentRequest {
     let mut req = request();
-    req.policy.max_iterations = 3;
+    req.policy.max_iterations = 4;
+    req.policy.max_tool_calls = 2;
     req.allowed_tools = vec!["EchoTool".into()];
+    if let Some(middleware) = middleware {
+        req.middleware = middleware;
+    }
+    req
+}
 
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("loop must complete");
+/// Records every hook call and changes nothing.
+#[derive(Default)]
+struct WatchingStage {
+    seen: Mutex<Vec<(LlmCallKind, &'static str)>>,
+}
 
-    let captured = transport.captured();
-    assert_eq!(
-        captured.len(),
-        2,
-        "transport must observe two requests across the iteration",
-    );
-    // The retained clone of the first request and the Arc received on
-    // the second request must point to DIFFERENT allocations. If they
-    // shared an allocation, `Arc::make_mut` skipped its CoW path and
-    // mutated the history the transport already held — exactly the
-    // determinism breach the invariant guards against.
-    assert!(
-        !Arc::ptr_eq(&captured[0], &captured[1]),
-        "Arc::make_mut must deep-clone when the transport retains a clone; \
-         got identical allocation across iterations",
-    );
-    // The retained first-call clone must still observe the original
-    // (empty) message history. If the loop mutated in place, the
-    // pushed ToolCalls turn would be visible here.
-    assert!(
-        captured[0].is_empty(),
-        "first-call retained clone must remain empty; loop must have pushed into its own copy",
-    );
-    // The second-call clone carries the assistant's tool-call turn
-    // followed by the tool result the loop pushed after dispatch.
-    assert_eq!(
-        captured[1].len(),
-        2,
-        "second-call clone must carry the new ToolCalls and ToolResult messages",
-    );
+#[async_trait]
+impl MiddlewareStage for WatchingStage {
+    fn name(&self) -> &'static str {
+        "watcher"
+    }
+
+    async fn on_request(&self, stage: StageRequest<'_>) -> StageOutcome {
+        self.seen
+            .lock()
+            .expect("WatchingStage mutex poisoned")
+            .push((stage.kind, "request"));
+        StageOutcome::Continue
+    }
+
+    async fn on_response(&self, stage: StageResponse<'_>) -> StageOutcome {
+        self.seen
+            .lock()
+            .expect("WatchingStage mutex poisoned")
+            .push((stage.kind, "response"));
+        StageOutcome::Continue
+    }
+}
+
+/// Seeded history and tool outputs. The protected and clean variants have identical
+/// lengths; only the clean one breaks every pattern's separator.
+struct HotPathFixture {
+    history: Vec<OrnoChatMessage>,
+    outputs: Vec<String>,
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn words(&mut self, bytes: usize) -> String {
+        let mut out = String::with_capacity(bytes);
+        while out.len() < bytes {
+            let letter = b'a' + u8::try_from(self.next() % 26).expect("below 26");
+            out.push(if self.next().is_multiple_of(7) {
+                ' '
+            } else {
+                char::from(letter)
+            });
+        }
+        out
+    }
+}
+
+impl HotPathFixture {
+    fn build(protected: bool, history_pairs: usize, tool_turns: usize) -> Self {
+        let mut rng = Rng(FIXTURE_SEED);
+        let mut text = |bytes: usize| {
+            let n = rng.next();
+            let line = format!(
+                "ticket-{:06} acct-ABCD-{:04} token_{n:016x} badge#{:05} ref:XYZ{:03} ",
+                n % 1_000_000,
+                n % 10_000,
+                n % 100_000,
+                n % 1000,
+            );
+            let line = if protected {
+                line
+            } else {
+                [
+                    ("ticket-", "ticket~"),
+                    ("acct-", "acct~"),
+                    ("token_", "token~"),
+                ]
+                .into_iter()
+                .chain([("badge#", "badge~"), ("ref:", "ref~")])
+                .fold(line, |line, (from, to)| line.replace(from, to))
+            };
+            line + &rng.words(bytes)
+        };
+        let history = (0..history_pairs)
+            .flat_map(|_| {
+                [
+                    OrnoChatMessage::user(text(900)),
+                    OrnoChatMessage::assistant(text(900)),
+                ]
+            })
+            .collect();
+        let outputs = (0..tool_turns).map(|_| text(450)).collect();
+        Self { history, outputs }
+    }
+
+    fn digest(&self, hasher: &mut blake3::Hasher) {
+        let history = serde_json::to_vec(&self.history).expect("serializes");
+        hasher.update(&history);
+        for output in &self.outputs {
+            hasher.update(output.as_bytes());
+        }
+    }
+}
+
+/// `turns` model calls: tool calls on all but the last, then a plain answer.
+fn scripted_turns(turns: u32) -> Vec<LlmResponse> {
+    let mut responses: Vec<_> = (1..turns)
+        .map(|n| {
+            ScriptedTransport::tool_call_response(
+                format!("c{n}"),
+                QueuedOutputTool::NAME,
+                serde_json::json!({}),
+            )
+        })
+        .collect();
+    responses.push(ScriptedTransport::text_response("done"));
+    responses
+}
+
+fn fixture_agent(
+    transport: Arc<dyn LlmTransport>,
+    fixture: &HotPathFixture,
+    middleware: Arc<ResolvedMiddleware>,
+    turns: u32,
+) -> (LoopAgent, AgentRequest) {
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport,
+        sink: Arc::new(InMemorySink::new()),
+        redactor: Arc::new(Redactor::default()),
+        body_excerpt_max_bytes: 256,
+        tools: vec![Arc::new(QueuedOutputTool::new(fixture.outputs.clone()))],
+    });
+    let mut req = AgentRequest {
+        history: fixture.history.clone(),
+        middleware,
+        allowed_tools: vec![QueuedOutputTool::NAME.into()],
+        ..request()
+    };
+    req.policy.max_iterations = turns + 1;
+    req.policy.max_tool_calls = turns;
+    req.policy.max_total_tokens = 1_000_000;
+    (agent, req)
+}
+
+async fn run_fixture(
+    transport: Arc<dyn LlmTransport>,
+    fixture: &HotPathFixture,
+    middleware: Arc<ResolvedMiddleware>,
+    turns: u32,
+) -> AgentRun {
+    let (agent, req) = fixture_agent(transport, fixture, middleware, turns);
+    agent.run("run_hot_path", "n", req).await
 }

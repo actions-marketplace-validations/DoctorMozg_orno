@@ -1,12 +1,16 @@
 [package]
-name = "orno-cli"
+name = "orno"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Command-line interface for the orno orchestrator."
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "CI-native runner for strict agentic loops: bounded, recorded, replayable LLM agent pipelines."
 
 [[bin]]
 name = "orno"
@@ -25,12 +29,13 @@ workspace = true
 test-transport = []
 
 [dependencies]
-orno-core = { workspace = true }
+orno-core = { workspace = true, features = ["script", "mcp", "mcp-auth", "sandbox"] }
 
 anyhow = { workspace = true }
-async-trait = "0.1"
+async-trait = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }
@@ -38,8 +43,13 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+win-pipes-sys = "0.1.1"
+
 [dev-dependencies]
 assert_cmd = { workspace = true }
 insta = { workspace = true }
 predicates = { workspace = true }
-tempfile = { workspace = true }

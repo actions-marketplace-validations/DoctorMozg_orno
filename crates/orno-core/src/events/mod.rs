@@ -7,34 +7,38 @@
 //!
 //! Layout: `event.rs` holds the `Event` enum; `failure.rs` holds the
 //! typed failure payloads (`NodeFailure`, `LlmFailure`) plus
-//! `SkipReason` / `BudgetKind`. `mod.rs` owns the `EventEnvelope` wire
+//! `BudgetKind`. `mod.rs` owns the `EventEnvelope` wire
 //! format, the schema version constant, and the `truncate_excerpt`
 //! helper shared by the failure classifier and the agent loop's
 //! excerpt emission.
 
-pub mod event;
-pub mod failure;
-pub mod in_memory_sink;
-pub mod redactor;
-pub mod sink;
-pub mod streaming_sink;
+pub(crate) mod event;
+pub(crate) mod failure;
+pub mod git_sink;
+pub(crate) mod in_memory_sink;
+pub(crate) mod redactor;
+pub(crate) mod sink;
+pub(crate) mod streaming_sink;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-pub use event::Event;
-pub use failure::{BudgetKind, LlmFailure, NodeFailure, SkipReason};
+pub use crate::middleware::privacy::protect_diagnostic_with_snapshot;
+pub use event::{CallMetadata, Event, MergeStatus, RunUsage};
+pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure, ToolDenialCode};
+pub use git_sink::GitEventSink;
 pub use in_memory_sink::InMemorySink;
-pub use redactor::Redactor;
+pub use redactor::{DeltaRedactor, RedactionSnapshot, Redactor, valid_output_schema};
 pub use sink::EventSink;
 pub use streaming_sink::StreamingSink;
 
 /// Re-export of `llm::Usage` so `LlmResponseReceived` can carry it
 /// without cross-module coupling at the event-consumer layer.
-pub use crate::llm::Usage;
+pub use crate::vocab::Usage;
 
 /// Wire envelope for every event persisted or broadcast.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EventEnvelope {
     pub schema_version: u32,
     pub seq: u64,
@@ -44,6 +48,7 @@ pub struct EventEnvelope {
     /// human-readable correlator that makes event streams legible in
     /// logs without a tool to decode them.
     #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
     pub timestamp: OffsetDateTime,
     pub event: Event,
 }
@@ -51,12 +56,54 @@ pub struct EventEnvelope {
 impl EventEnvelope {
     /// Build an envelope with the current schema version and a freshly
     /// captured UTC timestamp. The caller owns `seq` because the
-    /// scheduler is the only component authoritative for emission
+    /// script runner is the only component authoritative for emission
     /// order.
     #[must_use]
     pub fn new(seq: u64, event: Event) -> Self {
+        let schema_version = match &event {
+            Event::RunStarted { .. }
+            | Event::RunFinished { .. }
+            | Event::LlmRequestStarted { .. }
+            | Event::LlmResponseReceived { .. }
+            | Event::ToolCallRecorded { .. } => CURRENT_SCHEMA_VERSION,
+            Event::ToolDenied { .. } => 9,
+            Event::NodeFinished { failure, .. } => match failure {
+                Some(NodeFailure::ToolDenied { .. }) => 9,
+                Some(NodeFailure::PrivacyBlocked | NodeFailure::ContextOverflow { .. }) => 8,
+                None
+                | Some(
+                    NodeFailure::NoExecutorRegistered { .. }
+                    | NodeFailure::ExecutorError { .. }
+                    | NodeFailure::NodePayloadFailure { .. }
+                    | NodeFailure::IterationLimitExceeded { .. }
+                    | NodeFailure::BudgetExceeded { .. }
+                    | NodeFailure::OutputSchemaViolation { .. }
+                    | NodeFailure::TimedOut { .. }
+                    | NodeFailure::Cancelled { .. },
+                ) => 7,
+            },
+            Event::NodeStarted { .. }
+            | Event::AgentIterationStarted { .. }
+            | Event::LlmRequestFailed { .. }
+            | Event::WorktreeCreated { .. }
+            | Event::MergeStep { .. }
+            | Event::SubagentStarted { .. }
+            | Event::SubagentCompleted { .. }
+            | Event::SubagentFailed { .. }
+            | Event::SubagentDepthExceeded { .. }
+            | Event::NodeTimedOut { .. }
+            | Event::McpServerStarting { .. }
+            | Event::McpServerHandshaked { .. }
+            | Event::McpToolCallSent { .. }
+            | Event::McpToolCallCompleted { .. }
+            | Event::McpServerShuttingDown { .. }
+            | Event::McpServerExited { .. }
+            | Event::McpServerCrashed { .. }
+            | Event::NodeOutputTruncated { .. }
+            | Event::HistoryCompacted { .. } => 7,
+        };
         Self {
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version,
             seq,
             timestamp: OffsetDateTime::now_utc(),
             event,
@@ -64,48 +111,76 @@ impl EventEnvelope {
     }
 }
 
-/// Wire-format version.
-///
-/// **2 → 3 (PR #3, pre-opensource hardening pass).** Adds
-/// `Event::NodeOutputTruncated`, emitted when a `kind: shell` node's
-/// captured `stdout` or `stderr` exceeded the engine's new
-/// `max_node_output_bytes` cap. The variant is purely additive — it
-/// only fires on a new failure mode that previously could not occur
-/// (the prior `wait_with_output` path captured everything in memory),
-/// so existing replay files at version 2 remain readable as long as
-/// the consumer treats unknown event types non-fatally.
-///
-/// **1 → 2 (PR #2).** Two additive changes shipped together so the
-/// version only incremented once:
-///
-/// 1. `NodeStarted`, `NodeFinished`, `NodeSkipped`, and
-///    `AgentIterationStarted` now carry a `node_kind: String` field
-///    so downstream consumers can branch on agent-vs-shell without
-///    cross-referencing the pipeline YAML.
-/// 2. `NodePayloadFailure` carries an additional `signal: Option<i32>`
-///    field. On Unix, a process killed by a signal now reports
-///    `signal = Some(n)` and `exit_code = None` — previously
-///    `exit_code` was rolled to `-1` and the signal was lost.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+/// JSON Schema of the serialized [`EventEnvelope`], as `orno schema --events`
+/// prints it.
+#[must_use]
+pub(crate) fn json_schema() -> schemars::Schema {
+    schemars::generate::SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<EventEnvelope>()
+}
 
-/// Keep the leading `max_bytes` of a string on a UTF-8 boundary,
-/// suffixed with `"…"` when truncation occurred. HTTP error bodies put
-/// the actionable signal at the *front* (status text, JSON
-/// `error.message`); truncating from the head would drop exactly that
-/// — opposite of stderr tails where the cause sits at the end.
+/// Wire-format version, bumped on any change that breaks readers. Version 5
+/// added `RunFinished.output` / `error`, `NodeFailure::Cancelled`, and the
+/// call ids `<name>#<n>` with kinds `agent` and `cmd`. Version 6 removed
+/// `Event::NodeSkipped`, `RunFinished.skipped_nodes` and
+/// `NodeFailure::TemplateRenderFailed` along with the pipeline format that
+/// produced them. Version 7 added `Event::WorktreeCreated`,
+/// `RunFinished.kept_worktrees`, `BudgetKind::Worktrees`, `Event::MergeStep`
+/// and the node kinds `worktree` and `merge`. Version 8 adds middleware
+/// failure variants. Version 9 adds `reason_code` and `terminal` to
+/// `tool_denied` and `reason_code` to the `tool_denied` node failure.
+/// Version 10 renames usage counts to `input_tokens` / `output_tokens` and adds
+/// `run_started.orno_version`, `run_finished.usage`, `llm_request_started.effort`
+/// and `tool_call_recorded.reason_code`. Other event shapes keep version 7.
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+
+/// Version of the orno-core library, reported on `run_started`.
+pub const ORNO_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Keep the head of a string on a UTF-8 boundary, suffixed with `"…"`
+/// when truncation occurred; the result, marker included, fits `max_bytes`.
+/// HTTP error bodies put the actionable signal at the *front* (status
+/// text, JSON `error.message`); truncating from the head would drop
+/// exactly that — opposite of stderr tails where the cause sits at the end.
 ///
 /// The same head-retention semantics apply to prompt and response
 /// excerpts on `LlmRequestStarted` / `LlmResponseReceived`:
 /// a rendered prompt starts with the operator instruction, and a model
 /// response starts with the direct answer — truncating either from
 /// the back keeps the part a human would actually read first.
-pub(crate) fn truncate_excerpt(s: &str, max_bytes: usize) -> String {
+#[must_use]
+pub fn truncate_excerpt(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
+    // A cap too small for the marker still gets a cut, just an unmarked one.
+    let (budget, marker) = match max_bytes.checked_sub(TRUNCATION_MARKER.len()) {
+        Some(budget) => (budget, TRUNCATION_MARKER),
+        None => (max_bytes, ""),
+    };
+    let end = s.floor_char_boundary(budget);
+    format!("{}{marker}", &s[..end])
 }
+
+/// Keep the tail of a string on a UTF-8 boundary, prefixed with `"…"`
+/// when truncation occurred; the result, marker included, fits `max_bytes`.
+/// The cause of a failed process sits at the end of its stderr, so the
+/// tail is what matters.
+pub(crate) fn truncate_tail(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let (budget, marker) = match max_bytes.checked_sub(TRUNCATION_MARKER.len()) {
+        Some(budget) => (budget, TRUNCATION_MARKER),
+        None => (max_bytes, ""),
+    };
+    let start = s.ceil_char_boundary(s.len() - budget);
+    format!("{marker}{}", &s[start..])
+}
+
+const TRUNCATION_MARKER: &str = "…";
+
+#[cfg(test)]
+mod tests;

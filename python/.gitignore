@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+/.venv/
+/dist/
+# Written by hatch_build.py when building from a checkout.
+/LICENSE
+/src/orno/_version.py

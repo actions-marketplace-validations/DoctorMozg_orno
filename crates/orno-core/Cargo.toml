@@ -6,38 +6,63 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Core library for the orno CI-native multi-agent orchestrator."
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Core library for orno, a CI-native runner for strict agentic loops."
 
 [lints]
 workspace = true
+
+[features]
+default = ["script", "mcp", "mcp-auth", "sandbox"]
+# The JS pipeline VM (`script`, `execution::script_run`).
+script = ["dep:rquickjs"]
+# The rmcp-backed `RmcpClient`; the `McpClient` seam stays without it.
+mcp = ["dep:rmcp", "dep:process-wrap"]
+# OAuth client credentials for http MCP servers; links oauth2 and chrono.
+mcp-auth = ["mcp", "rmcp/auth", "rmcp/auth-client-credentials-jwt"]
+# Bubblewrap confinement; without it a configured sandbox is refused.
+sandbox = []
 
 [dependencies]
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml_ng = { workspace = true }
 schemars = { workspace = true }
-minijinja = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+futures-core = { workspace = true }
 tracing = { workspace = true }
 ulid = { workspace = true }
 genai = { workspace = true }
 blake3 = { workspace = true }
 reqwest = { workspace = true }
-rmcp = { workspace = true }
+rmcp = { workspace = true, optional = true }
+process-wrap = { workspace = true, optional = true }
 aho-corasick = { workspace = true }
 base64 = { workspace = true }
-hex = { workspace = true }
-lru = { workspace = true }
-async-trait = "0.1"
+async-trait = { workspace = true }
+regex = { workspace = true }
+globset = { workspace = true }
+ignore = { workspace = true }
+jsonschema = { workspace = true }
+rquickjs = { workspace = true, optional = true }
 # `tempfile::NamedTempFile` is used by the `EditHandler` / `WriteHandler`
 # atomic-write path in production, so the dep stays in `[dependencies]`
 # rather than `[dev-dependencies]`.
 tempfile = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 rstest = { workspace = true }
+# Virtual clock (`#[tokio::test(start_paused = true)]`) used in unit and integration tests.
+tokio = { workspace = true, features = ["test-util"] }
+# Event-stream snapshots of whole script runs.
+insta = { workspace = true }
 # Used in tests to capture and assert on `tracing::warn!` output from
 # failure paths inside the engine. Production code only depends on the
 # `tracing` macro crate; this is test-only.
@@ -45,3 +70,6 @@ tracing-subscriber = { workspace = true }
 # In-process HTTP server used by mcp_http.rs to exercise the rmcp
 # streamable-HTTP client without a live network dep.
 wiremock = { workspace = true }
+# Verifies the private_key_jwt assertions sent to the fake identity provider
+# in tests/mcp_oauth/; test-only.
+jsonwebtoken = { workspace = true }

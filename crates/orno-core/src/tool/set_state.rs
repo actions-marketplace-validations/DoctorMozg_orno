@@ -1,5 +1,5 @@
-//! `SetState` tool — write a single top-level key under
-//! `nodes.<self>.state.*`. Effect class
+//! `SetState` tool — write a single top-level key of the agent call's
+//! `state`, returned as `AgentResult.state`. Effect class
 //! [`ToolEffect::ContextSelf`]; gate in [`LoopAgent`](crate::agent::LoopAgent)
 //! pre-clears the call against `allow_context_writes`.
 //!
@@ -16,12 +16,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 use crate::events::Redactor;
+use crate::middleware::privacy::{BlockReason, Decision, Disposition};
 
 const TOOL_NAME: &str = "SetState";
 
@@ -39,7 +42,7 @@ struct SetStateArgs {
 
 /// Handler for the `SetState` builtin. Holds the per-run redactor and
 /// the size cap so `invoke` has everything it needs without reaching
-/// for globals. The cap is normally `EngineConfig.max_output_bytes`
+/// for globals. The cap is normally `RunnerConfig.max_output_bytes`
 /// (shared with excerpt caps).
 #[derive(Debug, Clone)]
 pub struct SetStateHandler {
@@ -48,7 +51,7 @@ pub struct SetStateHandler {
 }
 
 impl SetStateHandler {
-    /// Build a handler bound to this run's redactor and the engine's
+    /// Build a handler bound to this run's redactor and the runner's
     /// byte cap. `Arc<Redactor>` is cloned from the one `LoopAgent`
     /// already holds; there is one redactor per run.
     #[must_use]
@@ -67,10 +70,10 @@ impl ToolHandler for SetStateHandler {
     }
 
     fn description(&self) -> &str {
-        "Set a single top-level key under this node's `state` tree. \
+        "Set a single top-level key under this call's `state` object. \
          `key` must match [A-Za-z_][A-Za-z0-9_]*. `value` is any JSON \
          value and replaces the prior value at that key wholesale. \
-         Visible to downstream nodes as `nodes.<this-node>.state.<key>`."
+         The script reads it as `state.<key>` on the agent result."
     }
 
     fn schema(&self) -> Value {
@@ -81,8 +84,12 @@ impl ToolHandler for SetStateHandler {
         ToolEffect::ContextSelf
     }
 
+    fn protected_argument_pointers(&self, _args: &Value) -> Vec<String> {
+        vec!["/key".into()]
+    }
+
     #[instrument(
-        skip(self, args),
+        skip(self, inv, args),
         fields(tool.name = TOOL_NAME, tool.call_id = %inv.call_id, node.id = %inv.node_id),
     )]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
@@ -91,12 +98,21 @@ impl ToolHandler for SetStateHandler {
                 name: TOOL_NAME.to_string(),
                 message: e.to_string(),
             })?;
+        if self.redactor.redact(&key) != key {
+            return Err(ToolError::PrivacyBlocked {
+                decision: Decision {
+                    disposition: Disposition::Blocked(BlockReason::Identity),
+                    rules: Vec::new(),
+                },
+            });
+        }
         validate_key(&key)?;
 
-        // Redact secret leaves before storage so downstream template
-        // renders never re-materialize a secret that happened to be in
+        // Redact secret leaves before storage so the returned state
+        // never re-materializes a secret that happened to be in
         // the written payload.
-        let redacted = self.redactor.redact_json(&value);
+        let mut redacted = value;
+        self.redactor.redact_json(&mut redacted);
 
         let handle = inv.state_handle.ok_or_else(|| ToolError::Invocation {
             name: TOOL_NAME.to_string(),
@@ -114,7 +130,7 @@ impl ToolHandler for SetStateHandler {
             source: "state buffer mutex poisoned".into(),
         })?;
 
-        let map = as_object_mut(&mut guard).ok_or_else(|| ToolError::Invocation {
+        let map = guard.as_object_mut().ok_or_else(|| ToolError::Invocation {
             name: TOOL_NAME.to_string(),
             source: "state buffer is not a JSON object — LoopAgent initializer invariant violated"
                 .into(),
@@ -124,24 +140,22 @@ impl ToolHandler for SetStateHandler {
         // roll back if it exceeds the cap. Keeping the rollback inline
         // avoids a full clone of the map on the happy path.
         let previous = map.insert(key.clone(), redacted.clone());
-        let serialized_len = serde_json::to_string(&*guard)
-            .map(|s| s.len())
-            .map_err(|e| ToolError::Invocation {
-                name: TOOL_NAME.to_string(),
-                source: Box::new(e),
-            })?;
+        let serialized_len =
+            serde_json::to_string(&*map)
+                .map(|s| s.len())
+                .map_err(|e| ToolError::Invocation {
+                    name: TOOL_NAME.to_string(),
+                    source: Box::new(e),
+                })?;
 
         if serialized_len > self.max_bytes {
-            // Re-borrow as object for rollback; we already validated shape.
-            if let Some(map) = as_object_mut(&mut guard) {
-                match previous {
-                    Some(prev) => {
-                        map.insert(key.clone(), prev);
-                    },
-                    None => {
-                        map.remove(&key);
-                    },
-                }
+            match previous {
+                Some(prev) => {
+                    map.insert(key.clone(), prev);
+                },
+                None => {
+                    map.remove(&key);
+                },
             }
             return Err(ToolError::StateTooLarge {
                 name: TOOL_NAME.to_string(),
@@ -192,288 +206,5 @@ fn validate_key(k: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn as_object_mut(v: &mut Value) -> Option<&mut Map<String, Value>> {
-    match v {
-        Value::Object(m) => Some(m),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
-
-    use serde_json::json;
-
-    use super::*;
-    use crate::tool::StateHandle;
-
-    fn handler(redactor: Redactor, cap: usize) -> SetStateHandler {
-        SetStateHandler::new(Arc::new(redactor), cap)
-    }
-
-    fn empty_buffer() -> Mutex<Value> {
-        Mutex::new(Value::Object(Map::new()))
-    }
-
-    fn invocation_with<'a>(buf: &'a Mutex<Value>, call_id: &'a str) -> ToolInvocation<'a> {
-        ToolInvocation {
-            run_id: "run_test",
-            node_id: "n",
-            call_id,
-            depth: 0,
-            state_handle: Some(StateHandle::new(buf)),
-            token_budget_share: None,
-            roots: &[],
-        }
-    }
-
-    #[tokio::test]
-    async fn writes_key_and_value() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-
-        let out = h
-            .invoke(
-                invocation_with(&buf, "c1"),
-                json!({ "key": "plan", "value": { "status": "ready" } }),
-            )
-            .await
-            .expect("happy path must succeed");
-
-        assert!(
-            out.starts_with("ok: wrote `plan`"),
-            "unexpected output: {out}"
-        );
-        let guard = buf.lock().unwrap();
-        assert_eq!(
-            guard.get("plan").expect("plan key present"),
-            &json!({ "status": "ready" })
-        );
-    }
-
-    #[tokio::test]
-    async fn accepts_null_value() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-        h.invoke(
-            invocation_with(&buf, "c1"),
-            json!({ "key": "maybe", "value": null }),
-        )
-        .await
-        .expect("null must be an accepted value");
-        assert_eq!(buf.lock().unwrap().get("maybe"), Some(&Value::Null));
-    }
-
-    #[tokio::test]
-    async fn second_write_to_same_key_replaces_wholesale() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-
-        h.invoke(
-            invocation_with(&buf, "c1"),
-            json!({ "key": "plan", "value": { "a": 1, "b": 2 } }),
-        )
-        .await
-        .unwrap();
-        h.invoke(
-            invocation_with(&buf, "c2"),
-            json!({ "key": "plan", "value": { "c": 3 } }),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            buf.lock().unwrap().get("plan").unwrap(),
-            &json!({ "c": 3 }),
-            "second write must replace, not merge"
-        );
-    }
-
-    #[tokio::test]
-    async fn dotted_key_is_invalid_args() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-
-        let err = h
-            .invoke(
-                invocation_with(&buf, "c1"),
-                json!({ "key": "plan.status", "value": "ready" }),
-            )
-            .await
-            .unwrap_err();
-        match err {
-            ToolError::InvalidArgs { name, message } => {
-                assert_eq!(name, TOOL_NAME);
-                assert!(message.contains('.') || message.contains("invalid"));
-            },
-            other => panic!("expected InvalidArgs, got {other:?}"),
-        }
-        assert!(
-            buf.lock().unwrap().as_object().unwrap().is_empty(),
-            "invalid key must not mutate state"
-        );
-    }
-
-    #[tokio::test]
-    async fn empty_key_is_invalid_args() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-        let err = h
-            .invoke(
-                invocation_with(&buf, "c1"),
-                json!({ "key": "", "value": 1 }),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ToolError::InvalidArgs { .. }));
-    }
-
-    #[tokio::test]
-    async fn digit_leading_key_is_invalid_args() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-        let err = h
-            .invoke(
-                invocation_with(&buf, "c1"),
-                json!({ "key": "1plan", "value": 1 }),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ToolError::InvalidArgs { .. }));
-    }
-
-    #[tokio::test]
-    async fn missing_key_is_invalid_args() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-        let err = h
-            .invoke(invocation_with(&buf, "c1"), json!({ "value": 1 }))
-            .await
-            .unwrap_err();
-        match err {
-            ToolError::InvalidArgs { message, .. } => assert!(message.contains("key")),
-            other => panic!("expected InvalidArgs, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn missing_value_is_invalid_args() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-        let err = h
-            .invoke(invocation_with(&buf, "c1"), json!({ "key": "plan" }))
-            .await
-            .unwrap_err();
-        match err {
-            ToolError::InvalidArgs { message, .. } => assert!(message.contains("value")),
-            other => panic!("expected InvalidArgs, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn oversize_payload_rejected_and_rolled_back() {
-        let buf = empty_buffer();
-        // Seed with an acceptable value so rollback has something to restore.
-        let h = handler(Redactor::default(), 64);
-        h.invoke(
-            invocation_with(&buf, "c1"),
-            json!({ "key": "plan", "value": "first" }),
-        )
-        .await
-        .unwrap();
-
-        let big = "x".repeat(200);
-        let err = h
-            .invoke(
-                invocation_with(&buf, "c2"),
-                json!({ "key": "plan", "value": big }),
-            )
-            .await
-            .unwrap_err();
-        match err {
-            ToolError::StateTooLarge { name, bytes, cap } => {
-                assert_eq!(name, TOOL_NAME);
-                assert!(bytes > cap, "bytes {bytes} must exceed cap {cap}");
-                assert_eq!(cap, 64);
-            },
-            other => panic!("expected StateTooLarge, got {other:?}"),
-        }
-
-        // Rollback: `plan` still holds the pre-write value.
-        assert_eq!(
-            buf.lock().unwrap().get("plan").unwrap(),
-            &json!("first"),
-            "oversize write must leave previous state intact"
-        );
-    }
-
-    #[tokio::test]
-    async fn oversize_on_new_key_removes_it_on_rollback() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 32);
-        let big = "y".repeat(200);
-        let _unused = h
-            .invoke(
-                invocation_with(&buf, "c1"),
-                json!({ "key": "plan", "value": big }),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            buf.lock().unwrap().as_object().unwrap().is_empty(),
-            "oversize write on a new key must not leave the key behind"
-        );
-    }
-
-    #[tokio::test]
-    async fn secret_in_value_is_redacted_before_storage() {
-        let mut secrets = BTreeMap::new();
-        secrets.insert("API_KEY".to_string(), "sk-LEAK-12345".to_string());
-        let redactor = Redactor::new(&secrets);
-        let h = handler(redactor, 1024);
-
-        let buf = empty_buffer();
-        h.invoke(
-            invocation_with(&buf, "c1"),
-            json!({
-                "key": "config",
-                "value": {
-                    "token": "sk-LEAK-12345",
-                    "nested": ["prefix sk-LEAK-12345 suffix"]
-                }
-            }),
-        )
-        .await
-        .unwrap();
-
-        let guard = buf.lock().unwrap();
-        let stored = guard.get("config").unwrap();
-        assert_eq!(stored.get("token").unwrap(), &json!("***"));
-        assert_eq!(
-            stored.get("nested").unwrap(),
-            &json!(["prefix *** suffix"]),
-            "redactor must walk array leaves",
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_state_handle_is_invocation_error() {
-        let h = handler(Redactor::default(), 1024);
-        let inv = ToolInvocation {
-            run_id: "run_test",
-            node_id: "n",
-            call_id: "c1",
-            depth: 0,
-            state_handle: None,
-            token_budget_share: None,
-            roots: &[],
-        };
-        let err = h
-            .invoke(inv, json!({ "key": "plan", "value": 1 }))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ToolError::Invocation { .. }));
-    }
-}
+mod tests;

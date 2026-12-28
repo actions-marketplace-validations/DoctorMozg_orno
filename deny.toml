@@ -1,13 +1,15 @@
 # cargo-deny 0.19+ configuration.
-# Run `cargo deny check` locally; CI runs deny per matrix {advisories, bans, licenses, sources}.
+# Run `cargo deny check` locally; CI runs a single `deny` job (`check`, all four sections).
 
 [graph]
 targets = [
     { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "x86_64-unknown-linux-musl" },
+    { triple = "aarch64-unknown-linux-musl" },
     { triple = "aarch64-apple-darwin" },
     { triple = "x86_64-pc-windows-msvc" },
 ]
-all-features = false
+all-features = true
 
 [output]
 feature-depth = 1
@@ -16,16 +18,16 @@ feature-depth = 1
 [advisories]
 version = 2
 yanked  = "warn"
-ignore  = [
-    # RUSTSEC-2025-0026: lru HashMap aliasing UB under Stacked Borrows.
-    # lru is used for the template cache (pipeline/template.rs). The UB
-    # requires a specific Rust toolchain + aliasing analysis mode to trigger
-    # and does not affect orno's read-through cache usage pattern. Tracked
-    # for upgrade once lru >=0.16.3 stabilizes in the dependency graph.
-    "RUSTSEC-2026-0002",
+ignore = [
+    # Unmaintained notice, not a vulnerability. chrono comes only via oauth2
+    # from rmcp `auth`, which orno-core enables only with its `mcp-auth`
+    # feature (default, and enabled by orno-cli). A `default-features = false`
+    # build without `mcp-auth` links neither oauth2 nor chrono.
+    # Drop this ignore once oauth2 or rmcp moves off chrono.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; only reachable via oauth2 in rmcp auth, behind orno-core's mcp-auth feature" },
 ]
 
-# --- License policy (AGPL-3.0 project; only permissive deps allowed) ---
+# --- License policy (MIT project; only permissive deps allowed) ---
 [licenses]
 version = 2
 allow = [
@@ -39,14 +41,13 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
-    "AGPL-3.0-only",    # workspace crates themselves
 ]
 confidence-threshold = 0.8
 
 # `ring` carries a composite MIT/ISC/OpenSSL license.
-# IMPORTANT: The hash below is a TEMPLATE VALUE. Before the deny/licenses CI
-# job passes, run `cargo deny check licenses` locally and replace the hash
-# with the value shown in the error output for the actual ring version.
+# The hash pins the LICENSE file contents of the ring version in Cargo.lock;
+# when a ring upgrade changes that file, `cargo deny check licenses` reports
+# the new value to paste here.
 [[licenses.clarify]]
 crate         = "ring"
 expression    = "MIT AND ISC AND OpenSSL"
@@ -59,14 +60,6 @@ wildcards                 = "deny"
 highlight                 = "all"
 workspace-default-features = "allow"
 external-default-features  = "allow"
-
-[[bans.deny]]
-crate  = "serde_yaml"
-reason = "archived upstream (Oct 2024); use serde_yaml_ng"
-
-[[bans.deny]]
-crate  = "serde_yml"
-reason = "RUSTSEC-2025-0068 (CVE fork of archived serde_yaml); use serde_yaml_ng"
 
 [[bans.deny]]
 crate  = "openssl-sys"

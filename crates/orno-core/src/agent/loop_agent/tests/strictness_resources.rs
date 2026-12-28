@@ -1,10 +1,16 @@
-use super::helpers::{EchoTool, LongOutputTool, RecordingScriptedTransport, request};
-use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
+use crate::agent::{Agent, BudgetScope};
 use crate::error::AgentError;
 use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
 use crate::llm::{LlmResponse, OrnoChatMessage, OrnoChatToolCall, Usage, dummy::ScriptedTransport};
+use crate::test_support::agent::{
+    EchoTool, LongOutputTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+};
+use crate::test_support::trace_capture::{
+    TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+};
 use crate::tool::ToolEffect;
+use rstest::rstest;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -20,13 +26,7 @@ async fn max_total_tokens_zero_sends_no_cap() {
         ScriptedTransport::text_response("done"),
     ]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: Vec::new(),
-    });
+    let agent = agent_with_tools(transport.clone(), sink, Vec::new());
 
     let mut req = request();
     req.policy.max_iterations = 1;
@@ -35,6 +35,7 @@ async fn max_total_tokens_zero_sends_no_cap() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("zero max_total_tokens must not error");
 
     let seen = transport.max_tokens_seen();
@@ -60,13 +61,7 @@ async fn tool_call_budget_exceeded() {
         ScriptedTransport::text_response("done"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 5;
@@ -76,6 +71,7 @@ async fn tool_call_budget_exceeded() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("must exceed tool call budget");
     match err {
         AgentError::BudgetExceeded { kind } => assert!(matches!(kind, BudgetKind::ToolCalls)),
@@ -96,13 +92,7 @@ async fn token_budget_breach_still_emits_llm_response_received() {
     // first response.
     let transport = ScriptedTransport::new(vec![ScriptedTransport::text_response("over cap")]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: Vec::new(),
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), Vec::new());
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -111,6 +101,7 @@ async fn token_budget_breach_still_emits_llm_response_received() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("must trip the token budget");
     match err {
         AgentError::BudgetExceeded { kind } => assert!(matches!(kind, BudgetKind::Tokens)),
@@ -147,38 +138,34 @@ async fn max_tokens_decrements_across_iterations() {
     // terminating the loop. The recording transport captures `max_tokens` on
     // both `complete` calls.
     let first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 200,
-            completion_tokens: 200,
+            input_tokens: 200,
+            output_tokens: 200,
             total_tokens: 400,
+            ..Default::default()
         }),
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
             fn_name: "EchoTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        ..LlmResponse::default()
     };
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
             total_tokens: 0,
+            ..Default::default()
         }),
-        tool_calls: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -188,6 +175,7 @@ async fn max_tokens_decrements_across_iterations() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("two iterations must complete within the token budget");
 
     let seen = transport.max_tokens_seen();
@@ -204,9 +192,36 @@ async fn max_tokens_decrements_across_iterations() {
     );
 }
 
+#[rstest]
+#[case::large_budget_leaves_provider_default(4_000_000, None)]
+#[case::just_above_threshold(16_385, None)]
+#[case::at_threshold(16_384, Some(16_384))]
+#[case::small_budget_caps(1_000, Some(1_000))]
+#[tokio::test]
+async fn budget_derived_cap_only_when_small(#[case] budget: u64, #[case] expected: Option<u32>) {
+    // Providers reject a `max_tokens` above the model's output limit, so a
+    // multi-million run budget must not become the per-request completion cap.
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        ScriptedTransport::text_response("done"),
+    ]));
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new());
+
+    let mut req = request();
+    req.policy.max_iterations = 1;
+    req.policy.max_total_tokens = budget;
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("run must succeed");
+
+    assert_eq!(transport.max_tokens_seen(), vec![expected]);
+}
+
 #[tokio::test]
 async fn tool_output_truncated_in_conversation_history() {
-    // WU-3.1 regression: a tool result whose byte length exceeds
+    // A tool result whose byte length exceeds
     // `policy.max_tool_output_bytes` must be head-truncated to the cap and an
     // ellipsis marker appended before being pushed onto `messages`. The
     // assertion targets the messages observed by the SECOND `complete()` call
@@ -215,30 +230,22 @@ async fn tool_output_truncated_in_conversation_history() {
     let tool = Arc::new(LongOutputTool::new(1_000));
 
     let first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        ..LlmResponse::default()
     };
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
-        usage: None,
-        tool_calls: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -249,6 +256,7 @@ async fn tool_output_truncated_in_conversation_history() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete after the truncated tool result");
 
     let observed = transport.messages_seen();
@@ -260,25 +268,68 @@ async fn tool_output_truncated_in_conversation_history() {
     let result_msg = second_req
         .iter()
         .find_map(|m| match m {
-            OrnoChatMessage::ToolResult { call_id, content } if call_id == "c1" => Some(content),
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "c1" => Some(content),
             _ => None,
         })
         .expect("second request must contain the tool-result message");
 
-    // 10 bytes of 'a' + the 3-byte UTF-8 ellipsis '…'.
+    // The 3-byte ellipsis counts against the 10-byte cap: 7 bytes of 'a' + '…'.
     assert_eq!(
         result_msg.len(),
-        10 + '…'.len_utf8(),
-        "truncated content must equal cap + ellipsis byte length",
+        10,
+        "truncated content including the marker must fit the cap",
     );
     assert!(
         result_msg.ends_with('…'),
         "truncated content must end with the ellipsis marker, got {result_msg:?}",
     );
     assert!(
-        result_msg.starts_with("aaaaaaaaaa"),
-        "truncated content must keep the first `cap` bytes",
+        result_msg.starts_with("aaaaaaa"),
+        "truncated content must keep the head of the output",
     );
+}
+
+#[tokio::test]
+async fn tool_output_redacts_secret_straddling_the_cap() {
+    // LongOutputTool emits 'a' * N; the secret is the aaaa run itself, so a
+    // cap inside it would leave a partial secret if truncation ran first.
+    let sink = Arc::new(InMemorySink::new());
+    let tool = Arc::new(LongOutputTool::new(1_000));
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        long_tool_call_response("c1"),
+        final_text_response(),
+    ]));
+    let secrets = std::collections::BTreeMap::from([("K".to_string(), "a".repeat(100))]);
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport: transport.clone(),
+        sink,
+        redactor: Arc::new(Redactor::new(&secrets)),
+        body_excerpt_max_bytes: 256,
+        tools: vec![tool],
+    });
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 1;
+    req.policy.max_tool_output_bytes = Some(50);
+    req.allowed_tools = vec!["LongOutputTool".into()];
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("loop completes");
+
+    let observed = transport.messages_seen();
+    let content = observed[1]
+        .iter()
+        .find_map(|m| match m {
+            OrnoChatMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("tool result in second request");
+    assert!(!content.contains('a'), "partial secret leaked: {content}");
 }
 
 /// Build a tool-call response that targets `LongOutputTool` with a given
@@ -286,14 +337,13 @@ async fn tool_output_truncated_in_conversation_history() {
 /// focused on its own assertions rather than the response shape boilerplate.
 fn long_tool_call_response(call_id: &str) -> LlmResponse {
     LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: call_id.into(),
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        ..LlmResponse::default()
     }
 }
 
@@ -301,8 +351,7 @@ fn final_text_response() -> LlmResponse {
     LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
-        usage: None,
-        tool_calls: Vec::new(),
+        ..LlmResponse::default()
     }
 }
 
@@ -325,13 +374,7 @@ async fn message_history_cap_truncates_oldest_messages() {
         final_text_response(),
     ]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 5;
@@ -342,6 +385,7 @@ async fn message_history_cap_truncates_oldest_messages() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete despite huge tool outputs");
 
     let observed = transport.messages_seen();
@@ -391,13 +435,7 @@ async fn message_history_cap_disabled_lets_history_grow() {
         final_text_response(),
     ]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 5;
@@ -408,6 +446,7 @@ async fn message_history_cap_disabled_lets_history_grow() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete");
 
     let observed = transport.messages_seen();
@@ -430,30 +469,22 @@ async fn tool_output_under_cap_passes_through_unchanged() {
     let tool = Arc::new(LongOutputTool::new(5));
 
     let first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        ..LlmResponse::default()
     };
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
-        usage: None,
-        tool_calls: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -464,13 +495,16 @@ async fn tool_output_under_cap_passes_through_unchanged() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("under-cap tool result must not derail the loop");
 
     let observed = transport.messages_seen();
     let result_msg = observed[1]
         .iter()
         .find_map(|m| match m {
-            OrnoChatMessage::ToolResult { call_id, content } if call_id == "c1" => Some(content),
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "c1" => Some(content),
             _ => None,
         })
         .expect("second request must contain the tool-result message");
@@ -496,26 +530,19 @@ async fn history_cap_evicts_multiple_messages_in_single_pass() {
     // after the first must carry at most the two most recent messages.
     let mut responses: Vec<LlmResponse> = (0..5)
         .map(|i| LlmResponse {
-            content: String::new(),
             finish_reason: Some("tool_calls".to_string()),
-            usage: None,
             tool_calls: vec![OrnoChatToolCall {
                 call_id: format!("c{i}"),
                 fn_name: "LongOutputTool".into(),
                 fn_arguments: serde_json::json!({}),
             }],
+            ..LlmResponse::default()
         })
         .collect();
     responses.push(final_text_response());
 
     let transport = Arc::new(RecordingScriptedTransport::new(responses));
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 6;
@@ -526,6 +553,7 @@ async fn history_cap_evicts_multiple_messages_in_single_pass() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete despite tiny history cap");
 
     let observed = transport.messages_seen();
@@ -555,13 +583,7 @@ async fn history_cap_keeps_at_least_two_messages() {
         final_text_response(),
     ]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -572,6 +594,7 @@ async fn history_cap_keeps_at_least_two_messages() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must not crash when the cap is smaller than any single message");
 
     let observed = transport.messages_seen();
@@ -591,28 +614,23 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     // (and billable) call that was only detected after the response.
     let sink = Arc::new(InMemorySink::new());
     let transport = Arc::new(RecordingScriptedTransport::new(vec![LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 200,
-            completion_tokens: 200,
+            input_tokens: 200,
+            output_tokens: 200,
             total_tokens: 400,
+            ..Default::default()
         }),
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
             fn_name: "EchoTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        ..LlmResponse::default()
     }]));
 
     let tool = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"));
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -620,10 +638,10 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     req.policy.max_tool_calls = 5;
     req.allowed_tools = vec!["EchoTool".into()];
 
-    let err = agent
-        .run("run_test", "n", req)
-        .await
-        .expect_err("budget exactly exhausted at iteration boundary must return BudgetExceeded");
+    let err =
+        agent.run("run_test", "n", req).await.result.expect_err(
+            "budget exactly exhausted at iteration boundary must return BudgetExceeded",
+        );
     assert!(
         matches!(
             err,
@@ -642,56 +660,34 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     );
 }
 
-#[tokio::test]
-async fn token_counter_saturates_at_u64_max_instead_of_wrapping() {
-    // F15 regression: `AtomicU64::fetch_add` wraps on overflow. If the
-    // counter wraps from near-`u64::MAX` to near-zero, the post-response
-    // budget check `total_tokens > max_total_tokens` no longer fires
-    // because the addition silently rolled over. The fix uses
-    // `fetch_update` with `saturating_add`, so a runaway response saturates
-    // the counter at `u64::MAX` and the budget breach is reported on the
-    // same iteration.
-    let sink = Arc::new(InMemorySink::new());
-    // `Usage::total_tokens` is `u32`, so the largest single-response
-    // delta we can express is `u32::MAX`. That's enough to drive the
-    // saturating path because the post-add check reads the counter
-    // back via `Ordering::Relaxed` and compares against
-    // `max_total_tokens`.
-    let huge_usage = u32::MAX;
-    let transport = Arc::new(RecordingScriptedTransport::new(vec![LlmResponse {
-        content: String::new(),
-        finish_reason: Some("stop".to_string()),
-        usage: Some(Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: huge_usage,
-        }),
-        tool_calls: Vec::new(),
-    }]));
+#[expect(
+    clippy::await_holding_lock,
+    reason = "TRACE_CAPTURE_LOCK guards a `()` and only serializes capture tests; the `current_thread` runtime has no other task to contend for it."
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn missing_usage_warns_when_parent_caps_tokens() {
+    // A child with no cap of its own still spends the parent's budget, so a
+    // response without usage degrades enforcement and must be flagged.
+    let _capture_lock = TRACE_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let buf = install_global_capture();
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: Vec::new(),
-    });
-
+    let agent = agent_with_tools(
+        Arc::new(RecordingScriptedTransport::new(vec![text_response("done")])),
+        Arc::new(InMemorySink::new()),
+        Vec::new(),
+    );
     let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.max_total_tokens = u64::from(huge_usage) - 1;
+    req.policy.max_total_tokens = 0;
+    req.parent_budget = Some(BudgetScope::new(100, None, 0, None));
 
-    let err = agent
+    agent
         .run("run_test", "n", req)
         .await
-        .expect_err("massive usage must trip the budget");
-    assert!(
-        matches!(
-            err,
-            AgentError::BudgetExceeded {
-                kind: BudgetKind::Tokens
-            }
-        ),
-        "expected BudgetExceeded(Tokens), got {err:?}",
-    );
+        .result
+        .expect("a missing usage block degrades the cap but does not fail");
+
+    let logs = capture_drain(&buf);
+    assert!(logs.contains("provider returned no usage"), "{logs}");
 }

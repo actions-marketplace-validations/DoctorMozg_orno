@@ -1,40 +1,61 @@
 //! Real MCP server integration test using `@modelcontextprotocol/server-filesystem`.
 //!
-//! These tests are gated behind `#[ignore]` — they require Node.js and an npm
-//! package install that is not guaranteed in CI. Run them explicitly with:
+//! These tests are gated behind `#[ignore]` — they require Node.js 24+ (the
+//! pinned server's `engines` floor) and an npm package install that is not
+//! guaranteed in CI. Run them explicitly with:
 //!
 //!   cargo test -p orno-core --test `mcp_real` -- --ignored
 //!
 //! They exercise `RmcpClient` against the actual MCP protocol
-//! rather than the inline Python fake in `mcp_fake.rs`.
+//! rather than the inline Python fake in `mcp_fake/main.rs`.
+#![cfg(feature = "mcp")]
 #![allow(clippy::print_stderr)] // skip-tracing in integration tests
 
 use orno_core::mcp::{McpClient, RmcpClient};
 use orno_core::pipeline::schema::McpStdioConfig;
 
-fn npx_available() -> bool {
-    std::process::Command::new("npx")
+/// Pinned so a new upstream release cannot change the server under test.
+const FILESYSTEM_SERVER_PACKAGE: &str = "@modelcontextprotocol/server-filesystem@2.4.2";
+
+/// Show debug tracing in the test output, so a failed handshake carries the
+/// server's stderr lines that `RmcpClient` forwards at debug level.
+fn init_test_tracing() {
+    drop(
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_max_level(tracing::Level::DEBUG)
+            .try_init(),
+    );
+}
+
+/// True when ``bin --version`` succeeds. Under CI a missing tool is a hard
+/// failure, so these tests cannot pass there by silently skipping.
+fn tool_available(bin: &str) -> bool {
+    let found = std::process::Command::new(bin)
         .arg("--version")
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        found || std::env::var_os("CI").is_none(),
+        "{bin} is required when CI is set"
+    );
+    found
 }
 
 fn filesystem_server_config(allowed_dir: &str) -> McpStdioConfig {
-    McpStdioConfig {
-        command: vec![
-            "npx".to_string(),
-            "-y".to_string(),
-            "@modelcontextprotocol/server-filesystem".to_string(),
-            allowed_dir.to_string(),
-        ],
-        env: std::collections::BTreeMap::new(),
-    }
+    McpStdioConfig::new(vec![
+        "npx".to_string(),
+        "-y".to_string(),
+        FILESYSTEM_SERVER_PACKAGE.to_string(),
+        allowed_dir.to_string(),
+    ])
 }
 
 #[tokio::test]
 #[ignore = "requires Node.js + @modelcontextprotocol/server-filesystem; run with --ignored"]
 async fn real_filesystem_server_initialize_returns_tools() {
-    if !npx_available() {
+    init_test_tracing();
+    if !tool_available("npx") {
         eprintln!("skipping: npx not available");
         return;
     }
@@ -42,7 +63,8 @@ async fn real_filesystem_server_initialize_returns_tools() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = filesystem_server_config(tmp.path().to_str().expect("utf8 path"));
 
-    let mut client = RmcpClient::new_stdio("filesystem".to_string(), &cfg);
+    let client =
+        RmcpClient::new_stdio("filesystem".to_string(), &cfg, None).expect("client builds");
     let tools = client
         .initialize()
         .await
@@ -66,7 +88,8 @@ async fn real_filesystem_server_initialize_returns_tools() {
 #[tokio::test]
 #[ignore = "requires Node.js + @modelcontextprotocol/server-filesystem; run with --ignored"]
 async fn real_filesystem_server_list_directory() {
-    if !npx_available() {
+    init_test_tracing();
+    if !tool_available("npx") {
         eprintln!("skipping: npx not available");
         return;
     }
@@ -76,7 +99,8 @@ async fn real_filesystem_server_list_directory() {
     std::fs::write(tmp.path().join("hello.txt"), "world").expect("write test file");
 
     let cfg = filesystem_server_config(tmp.path().to_str().expect("utf8 path"));
-    let mut client = RmcpClient::new_stdio("filesystem".to_string(), &cfg);
+    let client =
+        RmcpClient::new_stdio("filesystem".to_string(), &cfg, None).expect("client builds");
     let tools = client
         .initialize()
         .await

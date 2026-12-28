@@ -1,0 +1,371 @@
+//! JS pipeline files: a sandboxed `QuickJS` VM that loads the pipeline module
+//! and runs its `plan()` and `run()`.
+//!
+//! One VM lives on its own thread per load, because `QuickJS` values are not
+//! `Send`; callers talk to it over channels. The engine types stay private
+//! to this module, like `genai` behind `LlmTransport`.
+
+mod entry;
+mod host;
+mod jail;
+mod modules;
+mod run;
+pub(crate) mod usage;
+mod vm;
+mod watchdog;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::oneshot;
+
+use crate::error::ScriptError;
+use crate::events::Redactor;
+use crate::pipeline::PipelineSpec;
+
+pub use entry::{Declared, ScriptEntry};
+use host::ConsolePolicy;
+pub use jail::read_bounded_regular_file;
+pub use run::{
+    CallRequest, ExternalReply, ExternalSettlement, HostCall, HostKind, RunParams, ScriptEvent,
+    ScriptRun, SettlementDisposition,
+};
+use run::{Reply, RunLink, RunRequest};
+pub(crate) use run::{RunEvent, SettlementGate, SettlementMeta, SettlementNotice, Thrown};
+
+/// Bounds on a script. Wall-clock and memory limits are the only thing
+/// standing between a pipeline author's bug and a hung CI job.
+#[derive(Debug, Clone)]
+pub struct ScriptLimits {
+    /// Loading the module, including its top-level code and imports.
+    pub load_deadline: Duration,
+    /// One `plan()` call.
+    pub plan_deadline: Duration,
+    /// VM heap limit. Deferred console storage is capped independently at this amount or 64 MiB,
+    /// whichever is lower. An unlimited VM heap still has a 64 MiB deferred console cap.
+    pub memory_bytes: usize,
+    /// Stack limit of the VM.
+    pub stack_bytes: usize,
+}
+
+impl Default for ScriptLimits {
+    fn default() -> Self {
+        Self {
+            load_deadline: Duration::from_secs(5),
+            plan_deadline: Duration::from_secs(5),
+            memory_bytes: 64 * 1024 * 1024,
+            stack_bytes: 1024 * 1024,
+        }
+    }
+}
+
+pub(crate) enum Response<T> {
+    Sync(mpsc::Sender<T>),
+    Async(oneshot::Sender<T>),
+}
+
+impl<T> Response<T> {
+    fn send(self, value: T) -> Result<(), T> {
+        match self {
+            Self::Sync(tx) => tx.send(value).map_err(|error| error.0),
+            Self::Async(tx) => tx.send(value),
+        }
+    }
+}
+
+pub(crate) enum Request {
+    Plan {
+        env: BTreeMap<String, String>,
+        reply: Response<Result<Value, ScriptError>>,
+    },
+    AdmitConsole {
+        policy: Box<ConsolePolicy>,
+        subscriber: tracing::Dispatch,
+        reply: Response<()>,
+    },
+    Run(Box<RunRequest>),
+    /// An answer to a host call of the running `run()`.
+    Reply(Reply),
+    /// Stop the specific `run()` identified by `epoch`.
+    Abort {
+        epoch: u64,
+    },
+    /// Wake a parked `run()` after a VM-wide [`ScriptVm::cancel`].
+    CancelVm,
+    /// Leave the request loop; sent when the owning `ScriptVm` drops.
+    Shutdown,
+}
+
+/// A loaded pipeline module and the VM thread that owns it.
+///
+/// Clean requests reuse the realm. After dirty cleanup, bounded recovery rebuilds from pinned
+/// startup inputs and attempts to replay and verify prior plan setup. When setup cannot be
+/// verified, a successful explicit [`plan()`](Self::plan) on a fresh realm restores run access.
+/// Recovery does not recreate arbitrary `JavaScript` state from the retired realm.
+pub struct ScriptVm {
+    requests: Option<mpsc::Sender<Request>>,
+    thread: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    next_epoch: AtomicU64,
+    declared: Declared,
+    entry_blake3: String,
+}
+
+impl ScriptVm {
+    /// Load the pipeline file and read its declared `env` and `secrets`.
+    ///
+    /// Errors: `NotAScript` for a path without a `.js`/`.mjs` extension,
+    /// `ScriptError::Io` for an unreadable file, `ModuleRejected`
+    /// for a forbidden import, `Exception` for a throw or syntax error,
+    /// `Timeout` / `MemoryLimit` for a limit, `MissingExport` when `plan` is
+    /// absent, `InvalidExport` for a malformed `env` or `secrets`.
+    pub fn load(file: &Path, limits: &ScriptLimits) -> Result<Self, ScriptError> {
+        let entry = ScriptEntry::read(file)?;
+        Self::load_entry(entry, limits)
+    }
+
+    /// Evaluate a pre-read [`ScriptEntry`] under its already-pinned directory
+    /// jail without reopening the entry file on disk.
+    pub fn load_entry(entry: ScriptEntry, limits: &ScriptLimits) -> Result<Self, ScriptError> {
+        let (ready, answer) = mpsc::channel();
+        let mut vm = Self::start_thread(entry, limits, Response::Sync(ready))?;
+        vm.declared = answer.recv().map_err(|_| ScriptError::VmUnavailable)??;
+        Ok(vm)
+    }
+
+    /// Read and load a pipeline as in [`Self::load`] without blocking Tokio's scheduler.
+    #[tracing::instrument(skip_all)]
+    pub async fn load_async(file: &Path, limits: &ScriptLimits) -> Result<Self, ScriptError> {
+        let entry = ScriptEntry::read_async(file).await?;
+        Self::load_entry_async(entry, limits).await
+    }
+
+    /// Start the VM off the scheduler and await evaluation of the pinned entry.
+    #[tracing::instrument(skip_all)]
+    pub async fn load_entry_async(
+        entry: ScriptEntry,
+        limits: &ScriptLimits,
+    ) -> Result<Self, ScriptError> {
+        let (ready, answer) = oneshot::channel();
+        let limits = limits.clone();
+        let mut vm = tokio::task::spawn_blocking(move || {
+            Self::start_thread(entry, &limits, Response::Async(ready))
+        })
+        .await
+        .map_err(|e| ScriptError::Engine(format!("VM setup task failed: {e}")))??;
+        vm.declared = answer.await.map_err(|_| ScriptError::VmUnavailable)??;
+        Ok(vm)
+    }
+
+    fn start_thread(
+        entry: ScriptEntry,
+        limits: &ScriptLimits,
+        ready: Response<Result<Declared, ScriptError>>,
+    ) -> Result<Self, ScriptError> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (requests, inbox) = mpsc::channel();
+        let boot = vm::Boot {
+            jail: entry.jail,
+            main: entry.main,
+            file: entry.file,
+            source: entry.source,
+            limits: limits.clone(),
+            cancel: Arc::clone(&cancel),
+        };
+        let thread = std::thread::Builder::new()
+            .name("orno-js".to_string())
+            .stack_size(vm::THREAD_STACK_BYTES)
+            .spawn(move || vm::run(boot, ready, &inbox))
+            .map_err(|e| ScriptError::Engine(format!("cannot start the VM thread: {e}")))?;
+
+        Ok(Self {
+            requests: Some(requests),
+            thread: Some(thread),
+            cancel,
+            next_epoch: AtomicU64::new(0),
+            declared: Declared::default(),
+            entry_blake3: entry.blake3,
+        })
+    }
+
+    /// Lowercase hex BLAKE3 digest of the loaded entry script's raw bytes.
+    #[must_use]
+    pub fn entry_blake3(&self) -> &str {
+        &self.entry_blake3
+    }
+
+    /// Release console snapshots only after the caller has accepted the plan
+    /// and any recording preflight. The policy applies to subsequent logs too.
+    /// If recovery requires an explicit replacement plan, admit that plan again.
+    /// If the deferred buffer fills, admission reports the number of later records omitted.
+    pub fn admit_console(&self, spec: &PipelineSpec, redactor: &Arc<Redactor>) {
+        let (reply, answer) = mpsc::channel();
+        if self.request_console_admission(spec, redactor, Response::Sync(reply)) {
+            let _ = answer.recv();
+        }
+    }
+
+    /// Admit deferred console output as in [`Self::admit_console`] and await the flush.
+    #[tracing::instrument(skip_all)]
+    pub async fn admit_console_async(&self, spec: &PipelineSpec, redactor: &Arc<Redactor>) {
+        let (reply, answer) = oneshot::channel();
+        if self.request_console_admission(spec, redactor, Response::Async(reply)) {
+            let _ = answer.await;
+        }
+    }
+
+    fn request_console_admission(
+        &self,
+        spec: &PipelineSpec,
+        redactor: &Arc<Redactor>,
+        reply: Response<()>,
+    ) -> bool {
+        let Some(requests) = &self.requests else {
+            return false;
+        };
+        let middleware = spec.default_middleware();
+        let metadata_only = middleware.pii.is_none() && spec.has_any_pii();
+        let policy = ConsolePolicy {
+            middleware,
+            redactor: Arc::clone(redactor),
+            metadata_only,
+        };
+        let request = Request::AdmitConsole {
+            policy: Box::new(policy),
+            subscriber: tracing::dispatcher::get_default(Clone::clone),
+            reply,
+        };
+        requests.send(request).is_ok()
+    }
+
+    /// Declared `env` / `secrets` exports and whether the module exports `run`.
+    pub fn declared(&self) -> &Declared {
+        &self.declared
+    }
+
+    /// Run `plan(ctx)` with `env` as `ctx.env` and return its result as JSON.
+    /// `env` must hold exactly the declared names.
+    ///
+    /// Errors: the same limit and exception variants as `load`, plus
+    /// `PlanResult` when the return value is a promise, `undefined`, or not
+    /// JSON-serializable.
+    pub fn plan(&self, env: BTreeMap<String, String>) -> Result<Value, ScriptError> {
+        let (reply, answer) = mpsc::channel();
+        self.request_plan(env, Response::Sync(reply))?;
+        answer.recv().map_err(|_| ScriptError::VmUnavailable)?
+    }
+
+    /// Evaluate `plan(ctx)` as in [`Self::plan`] without blocking Tokio's scheduler.
+    #[tracing::instrument(skip_all)]
+    pub async fn plan_async(&self, env: BTreeMap<String, String>) -> Result<Value, ScriptError> {
+        let (reply, answer) = oneshot::channel();
+        self.request_plan(env, Response::Async(reply))?;
+        answer.await.map_err(|_| ScriptError::VmUnavailable)?
+    }
+
+    fn request_plan(
+        &self,
+        env: BTreeMap<String, String>,
+        reply: Response<Result<Value, ScriptError>>,
+    ) -> Result<(), ScriptError> {
+        self.requests
+            .as_ref()
+            .ok_or(ScriptError::VmUnavailable)?
+            .send(Request::Plan { env, reply })
+            .map_err(|_| ScriptError::VmUnavailable)
+    }
+
+    /// Start `run(ctx)` and return the channel its host calls arrive on.
+    ///
+    /// The script executes on the VM thread; this returns at once. Each call
+    /// gets its own run epoch and cancellation token so aborting one run does
+    /// not poison the VM for a later run. Clean runs share the loaded JS realm.
+    ///
+    /// Errors: `ScriptError::VmUnavailable` when the VM thread is gone. If recovery
+    /// could not verify the prior plan setup, the terminal event reports an engine
+    /// error until a new [`plan()`](Self::plan) succeeds.
+    pub fn run(&self, params: RunParams) -> Result<ScriptRun, ScriptError> {
+        let requests = self.requests.as_ref().ok_or(ScriptError::VmUnavailable)?;
+        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let run_cancel = Arc::new(AtomicBool::new(false));
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = RunLink {
+            epoch,
+            events,
+            requests: requests.clone(),
+        };
+        requests
+            .send(Request::Run(Box::new(RunRequest {
+                epoch,
+                params,
+                link,
+                cancel: Arc::clone(&run_cancel),
+            })))
+            .map_err(|_| ScriptError::VmUnavailable)?;
+        Ok(ScriptRun::vm(epoch, receiver, requests.clone(), run_cancel))
+    }
+
+    /// Permanently cancel this VM, interrupting any active or subsequent run.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(requests) = &self.requests
+            && requests.send(Request::CancelVm).is_err()
+        {
+            tracing::debug!("the VM thread had already stopped");
+        }
+    }
+
+    /// The flag behind [`ScriptVm::cancel`], for a test thread that cannot hold
+    /// the VM while a call is in flight.
+    #[cfg(test)]
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+}
+
+impl Drop for ScriptVm {
+    fn drop(&mut self) {
+        // A `ScriptRun` or an unanswered `HostCall` may still hold a sender,
+        // so closing ours would not wake the VM thread.
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(requests) = self.requests.take()
+            && requests.send(Request::Shutdown).is_err()
+        {
+            tracing::debug!("the VM thread had already stopped");
+        }
+        if let Some(thread) = self.thread.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                drop(runtime.spawn_blocking(move || join(thread)));
+            } else {
+                join(thread);
+            }
+        }
+    }
+}
+
+fn join(thread: JoinHandle<()>) {
+    if thread.join().is_err() {
+        tracing::error!("the JS VM thread panicked");
+    }
+}
+
+fn trace_admission(file: &Path, declared: &Declared, hide_path: bool, redactor: &Redactor) {
+    let env = declared.env.len();
+    let secrets = declared.secrets.len();
+    if hide_path {
+        tracing::debug!(env, secrets, "pipeline module loaded");
+    } else {
+        let file = file.to_string_lossy();
+        tracing::debug!(file = %redactor.redact(&file), env, secrets, "pipeline module loaded");
+    }
+}
+
+#[cfg(test)]
+mod run_tests;
+#[cfg(test)]
+mod tests;

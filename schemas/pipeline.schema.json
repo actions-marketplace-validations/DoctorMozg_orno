@@ -1,88 +1,172 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Pipeline",
+  "title": "PipelineSpec",
+  "description": "A validated `plan()` result.",
   "type": "object",
   "properties": {
     "agents": {
-      "description": "Named agent configurations, referenced from `kind: agent` nodes\nby `agent: <name>`.",
+      "description": "Named agent configurations, called from `run()` as `ctx.agent.<name>`.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/AgentConfig"
       },
       "default": {}
     },
+    "budget": {
+      "$ref": "#/$defs/SpecBudget"
+    },
+    "callback_tools": {
+      "description": "Tools an SDK host serves with its own functions; agents call them as `callback.<name>`.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/CallbackToolSpec"
+      }
+    },
+    "commands": {
+      "description": "Named external commands, called from `run()` as `ctx.cmd.<name>`.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/CommandSpec"
+      },
+      "default": {}
+    },
+    "git": {
+      "description": "Opt-in git access: worktrees and merges. Absent means neither.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GitSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mcp_defaults": {
+      "description": "Defaults for MCP servers that do not set their own.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/McpDefaults"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "mcp_servers": {
-      "description": "MCP servers spawned at run start, torn down at run end.",
+      "description": "MCP servers; those an agent references are spawned at run start and\ntorn down at run end.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/McpServerConfig"
       },
       "default": {}
     },
-    "nodes": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/Node"
-      }
+    "middleware": {
+      "description": "Defaults for agents and run-level middleware.",
+      "$ref": "#/$defs/MiddlewareConfig"
     },
-    "pass_env": {
-      "description": "Names pulled from the process environment into the `env.*`\ntemplate namespace at run start. Opt-in only — the\nprocess environment is not auto-inherited. Names not present via\n`pass_env`, `-e`, or `--env-file` are a template-render error.",
-      "type": "array",
-      "default": [],
-      "items": {
-        "type": "string"
-      }
+    "retry": {
+      "description": "Retry policy for every agent's LLM calls; an agent's `retry` overrides it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RetryPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
-    "secrets": {
-      "description": "User-declared credential names, routed into the redacted\n`secrets.*` template namespace. Provider-known names\n(e.g. `OPENROUTER_API_KEY`) are auto-pulled by the transport and\ndo not need to appear here; this list is for additional secrets\nsuch as MCP server tokens.",
-      "type": "array",
-      "default": [],
-      "items": {
-        "type": "string"
-      }
-    },
-    "vars": {
-      "type": "object",
-      "additionalProperties": true,
-      "default": {}
-    },
-    "version": {
-      "description": "Schema version. Incremented whenever the schema changes in a\nbackwards-incompatible way.",
-      "type": "integer",
-      "format": "uint32",
-      "default": 1,
-      "minimum": 0
+    "workflow": {
+      "description": "Name that lets a recording replay on another host: 1-128 characters of\n`A-Z a-z 0-9 . _ : / -`.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
+  "additionalProperties": false,
   "required": [
-    "nodes"
+    "budget"
   ],
   "$defs": {
     "AgentConfig": {
-      "description": "Named agent configuration. Referenced by `kind: agent` nodes and by\n`subagent.<name>` entries in another agent's `allowed_tools`.",
+      "description": "Named agent configuration. Called from `run()` as `ctx.agent.<name>` and\ndelegated to through `subagent.<name>` entries in another agent's\n`allowed_tools`.",
       "type": "object",
       "properties": {
         "allowed_tools": {
-          "description": "Tool allowlist. Builtin names (`Bash`, `Read`, `Edit`, `Write`,\n`WebFetch`), `mcp.<server>.<tool>` / `mcp.<server>.*`, and\n`subagent.<agent-name>`. Empty list means the agent has no tools.",
+          "description": "Tool allowlist. Builtin names (`Bash`, `Read`, `Edit`, `Write`,\n`Grep`, `Glob`, `WebFetch`, `SetState`), `mcp.<server>.<tool>` / `mcp.<server>.*`, and\n`subagent.<agent-name>`. Empty list means the agent has no tools.",
           "type": "array",
           "default": [],
           "items": {
             "type": "string"
           }
         },
+        "base_url": {
+          "description": "Endpoint that replaces the provider's default (`openai`,\n`anthropic`, `openrouter`), or `OLLAMA_HOST` for `ollama`. Same\nrule as an MCP http url: `https`, or `http` to a loopback host; a\nliteral blocked IP is rejected. With it set, the\nvendor API-key variable is optional, so auth can come from `headers`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "description": "Optional reasoning effort for the configured model.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headers": {
+          "description": "Extra request headers. A value may be a secret handle; every value is\nredacted from logs, events and recordings like a secret. A\nheader named like the provider's auth header (`Authorization`,\n`x-api-key`) replaces the one built from the API key.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretString"
+          }
+        },
+        "middleware": {
+          "description": "Whole-plugin overrides of the pipeline's middleware defaults.",
+          "$ref": "#/$defs/MiddlewareConfig"
+        },
         "model": {
           "description": "Provider-side model identifier. For `OpenRouter` this is the\nslash-prefixed route (`openai/gpt-5`); for direct-vendor\nproviders this is the vendor's own model name.",
           "type": "string"
         },
+        "output_schema": {
+          "description": "JSON Schema (an object schema) the agent's final answer must\nsatisfy. When set, the agent finishes by calling the synthetic\n`Respond` tool, whose parameters are this schema; the validated\nvalue is returned as `AgentResult.json`. Remote `$ref`s are not\nresolved."
+        },
         "policy": {
           "$ref": "#/$defs/AgentPolicy"
+        },
+        "price": {
+          "description": "What the model costs; required to meter this agent's spend against\n`policy.max_cost_usd`. There is no built-in price table, because\nprices go stale.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Price"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "provider": {
           "description": "`LlmTransport` provider key. Default in v0.1 is `openrouter`.",
           "type": "string"
         },
+        "retry": {
+          "description": "Retry policy for this agent's LLM calls; overrides the plan's `retry`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "system": {
-          "description": "Optional system prompt. Rendered with the same template context\nas `initial_prompt`.",
+          "description": "Optional system prompt.",
           "type": [
             "string",
             "null"
@@ -90,32 +174,15 @@
           "default": null
         }
       },
+      "additionalProperties": false,
       "required": [
         "model",
         "provider",
         "policy"
       ]
     },
-    "AgentNode": {
-      "description": "Agent node — references a named entry in `Pipeline.agents`. Inline\nagent configuration at the node level is a v0.2+ convenience and is\nnot in the v0.1 schema (see `docs/yaml-spec.md`).",
-      "type": "object",
-      "properties": {
-        "agent": {
-          "description": "Name of an entry in the top-level `agents` map.",
-          "type": "string"
-        },
-        "initial_prompt": {
-          "description": "First user message sent to the agent loop. Rendered with the\n`nodes.<id>.*` / `vars.*` / `env.*` template context.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "agent",
-        "initial_prompt"
-      ]
-    },
     "AgentPolicy": {
-      "description": "Agent-loop strictness knobs. Every field is required in Rust\nconstruction; defaults belong in docs and examples, not silently\nin code. `allow_context_writes` gets `#[serde(default)]` so YAML\npipelines that don't opt into `SetState` keep deserializing — the\ndefault `false` matches the behavior of \"no mutable context.\"\nWall-clock is **not** here — `timeout:` is a universal node-level\nattribute applicable to every `NodeKind`.",
+      "description": "Agent-loop strictness knobs. Every field is required in Rust\nconstruction; defaults belong in docs and examples, not silently\nin code. Wall-clock is **not** here: the run-level `budget.timeout_secs`\nand the per-call `timeout_secs` option bound it.",
       "type": "object",
       "properties": {
         "allow_context_writes": {
@@ -136,6 +203,10 @@
             "type": "string"
           }
         },
+        "bash_env": {
+          "description": "Environment the `Bash` child gets on top of the safe allowlist.",
+          "$ref": "#/$defs/BashEnv"
+        },
         "blocked_domains": {
           "type": "array",
           "default": [],
@@ -143,19 +214,56 @@
             "type": "string"
           }
         },
+        "max_cost_usd": {
+          "description": "Spend cap in USD across the whole subagent tree, like\n`max_total_tokens`. Needs a `price` on this agent and on every\nsubagent reachable from it. `None` leaves cost unbounded.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
         "max_iterations": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0
         },
         "max_message_history_bytes": {
-          "description": "Soft cap on the approximate byte size of the accumulated\nconversation history (sum of content lengths across all\n`OrnoChatMessage` variants). When the history exceeds this\nthreshold after a push, the loop evicts the oldest messages\nuntil the history is back under the cap, always retaining the\ntwo most recent messages so the model sees at least one\nrequest-response round.\n\n`None` disables the cap (not recommended for long-running agents).\nThe default (4 MiB) is generous enough for normal tool-call loops\nand tight enough to prevent multi-gigabyte prompt payloads.",
+          "description": "Soft cap on the approximate byte size of the conversation history\n(content lengths of every message; the prompt and system prompt are\nnot counted). Checked once per turn, after all of the turn's tool\nresults are in. When the history is over the cap, the loop removes\nthe oldest whole turns, never separating a tool call from its\nresults and always keeping the newest turn, so a single turn larger\nthan the cap stays. `on_history_overflow` decides whether the\nremoved turns are dropped or summarized.\n\n`None` disables the cap (not recommended for long-running agents).\nThe default (4 MiB) is generous enough for normal tool-call loops\nand tight enough to prevent multi-gigabyte prompt payloads.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint",
           "default": 4194304,
+          "minimum": 0
+        },
+        "max_output_corrections": {
+          "description": "Corrective turns an `output_schema` agent gets for an invalid or\nmissing `Respond` before the call fails with `OutputSchemaViolation`.\n`None` means [`DEFAULT_OUTPUT_CORRECTIONS`]; needs an `output_schema`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "default": null,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "max_output_tokens": {
+          "description": "Cap on the tokens the model may generate in one response. Must be\nbelow `window_tokens` when a context budget applies.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_parse_retries": {
+          "description": "Malformed tool-argument payloads fed back to the model before the\nnext one fails the call with `ParseFailed`. Counted per agent loop.",
+          "type": "integer",
+          "format": "uint8",
+          "default": 0,
+          "maximum": 255,
           "minimum": 0
         },
         "max_subagent_depth": {
@@ -183,30 +291,438 @@
           "format": "uint64",
           "minimum": 0
         },
-        "on_parse_error": {
-          "$ref": "#/$defs/OnParseError"
+        "on_history_overflow": {
+          "description": "What happens to the turns removed by `max_message_history_bytes`.\nDefaults to `truncate`.",
+          "$ref": "#/$defs/OnHistoryOverflow",
+          "default": "truncate"
+        },
+        "on_iteration_limit": {
+          "description": "What happens when the last iteration is reached without an answer.",
+          "$ref": "#/$defs/OnIterationLimit",
+          "default": "fail"
+        },
+        "on_tool_denied": {
+          "description": "What a handler-raised denial (a path outside `roots`, a blocked\naddress) does. Config-level denials the model cannot fix always fail.",
+          "$ref": "#/$defs/DenialRecovery",
+          "default": "fail"
+        },
+        "on_unknown_tool": {
+          "description": "What a call to a tool missing from `allowed_tools` does.",
+          "$ref": "#/$defs/DenialRecovery",
+          "default": "fail"
         },
         "roots": {
-          "description": "Filesystem roots the `Read` / `Write` / `Edit` builtins are\njailed to. When the agent's `allowed_tools` list contains any\nof those names, this list must be non-empty — `LoopAgent`\nrejects with `AgentError::InvalidPolicy` at run start.\nCurrently only `roots[0]` is consulted; multi-root agents are\na v0.2+ extension.",
+          "description": "Filesystem roots the `Read` / `Write` / `Edit` / `Grep` / `Glob`\nbuiltins are jailed to. When the agent's `allowed_tools` list\ncontains any of those names, this list must be non-empty —\n`LoopAgent` rejects with `AgentError::InvalidPolicy` at run start.\nAn absolute path must sit inside some root; a relative path\nresolves against `roots[0]`, which is also the default search\ndirectory for `Grep` / `Glob` and the base for Bash `cwd`.\nAn entry is a path (`rw`) or `{ path, mode }`; `roots[0]` must be `rw`.",
           "type": "array",
           "default": [],
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Root"
           }
+        },
+        "sandbox": {
+          "description": "Runs `Bash` inside bubblewrap (Linux only): system directories\nread-only, `ro` / `rw` paths mounted as listed, no network unless\n`network` is true. With every `rw` path inside `roots` and no network\nnext to `allowed_domains`, `Bash` no longer needs `unconfined_shell`.\nThe run refuses to start when `bwrap` is missing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandboxSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "search": {
+          "description": "How `Grep` / `Glob` walk the roots. Set by the pipeline author, never\nby model arguments.",
+          "$ref": "#/$defs/SearchPolicy"
+        },
+        "unconfined_shell": {
+          "description": "Acknowledges that `Bash` escapes `allowed_domains` and `roots`:\na shell can open any connection and touch any path orno cannot\nsee. Pipeline validation rejects an agent that lists `Bash`\nnext to either confinement unless this is `true`.",
+          "type": "boolean",
+          "default": false
         }
       },
+      "additionalProperties": false,
       "required": [
         "max_iterations",
         "max_total_tokens",
         "max_tool_calls",
         "max_subagent_depth",
         "allow_mutations",
-        "allow_network",
-        "on_parse_error"
+        "allow_network"
+      ]
+    },
+    "BashEnv": {
+      "description": "Environment for the `Bash` child beyond the safe allowlist.",
+      "type": "object",
+      "properties": {
+        "pass": {
+          "description": "Variables copied from orno's own environment when present.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "set": {
+          "description": "Variables set to these values. A value may be a secret handle, which is\nalways redacted; a literal only when its name or value looks like a credential.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretString"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "CacheTelemetrySettings": {
+      "description": "Opt in to separate reporting of provider cache observations.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "CacheTelemetrySettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CacheTelemetrySettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "CacheTtl": {
+      "description": "Lifetime of a cached prefix. Writing a `1h` entry costs more than a `5m` one.",
+      "type": "string",
+      "enum": [
+        "5m",
+        "1h"
+      ]
+    },
+    "CallbackToolSpec": {
+      "description": "A tool backed by a function of the SDK host that runs the pipeline.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "What the model reads about the tool; must not be blank.",
+          "type": "string"
+        },
+        "effect": {
+          "description": "Side effects the host function has, checked against the calling agent's gates.",
+          "$ref": "#/$defs/DeclaredEffect"
+        },
+        "input_schema": {
+          "description": "JSON Schema object of the arguments, shown to the model as is."
+        },
+        "timeout_secs": {
+          "description": "Seconds the host may take to answer; the calling agent's deadline caps it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "input_schema",
+        "effect"
+      ]
+    },
+    "CommandFilterSettings": {
+      "description": "Opt in to projection for supported commands.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "CommandFilterSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandFilterSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "CommandSpec": {
+      "description": "An external program the script may run. `argv` is never passed through\na shell.",
+      "type": "object",
+      "properties": {
+        "argv": {
+          "description": "Program and fixed leading arguments.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "Environment overrides for the child, on top of the safe allowlist.\nA value may be a secret handle.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretString"
+          },
+          "default": {}
+        },
+        "sandbox": {
+          "description": "Runs the command inside bubblewrap (Linux only). It starts in the\nworking directory of the orno process, which must lie inside a `ro`\nor `rw` path. The run refuses to start when `bwrap` is missing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandboxSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "timeout_secs": {
+          "description": "Per-call wall-clock limit in seconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "tool": {
+          "description": "Offers the command to agents as the tool `cmd.<name>`.",
+          "$ref": "#/$defs/CommandTool"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "argv"
+      ]
+    },
+    "CommandTool": {
+      "description": "How a command is offered to agents as a tool.",
+      "type": "object",
+      "properties": {
+        "allow_args": {
+          "description": "Whether the model may append arguments to `argv`.",
+          "type": "boolean",
+          "default": false
+        },
+        "description": {
+          "description": "What the model reads about the tool; must not be blank.",
+          "type": "string"
+        },
+        "effect": {
+          "description": "Side effects the command has, checked against the calling agent's\ngates. `read_only` needs a closed `sandbox` that writes nowhere.",
+          "$ref": "#/$defs/DeclaredEffect",
+          "default": "mutations_and_network"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description"
+      ]
+    },
+    "CompressionSettings": {
+      "description": "Opt in to deterministic compression of eligible tool results.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "CompressionSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CompressionSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "ContextBudgetSettings": {
+      "description": "A per-request context window and the capacity reserved for completion.",
+      "type": "object",
+      "properties": {
+        "completion_reserve": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "tools": {
+          "description": "Declaration-form names intersected with the authorized tool catalog.\nOmission keeps every authorized tool. An empty list selects none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "window_tokens": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 2
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_tokens",
+        "completion_reserve"
+      ]
+    },
+    "ContextBudgetSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContextBudgetSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "DeclaredEffect": {
+      "description": "The side effects a pipeline author grants a tool orno cannot inspect.",
+      "oneOf": [
+        {
+          "description": "No side effects; needs neither gate.",
+          "type": "string",
+          "const": "read_only"
+        },
+        {
+          "description": "Network access; needs `allow_network`.",
+          "type": "string",
+          "const": "network"
+        },
+        {
+          "description": "Local mutations; needs `allow_mutations`.",
+          "type": "string",
+          "const": "mutations"
+        },
+        {
+          "description": "Both; needs both gates.",
+          "type": "string",
+          "const": "mutations_and_network"
+        }
+      ]
+    },
+    "DenialRecovery": {
+      "description": "Whether a refused tool call ends the agent call or goes back to the model.",
+      "oneOf": [
+        {
+          "description": "End the call with a `tool_denied` failure.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Return the denial as the tool result and keep looping. The call is\nstill charged, so `max_tool_calls` bounds repeated denials.",
+          "type": "string",
+          "const": "feedback"
+        }
+      ]
+    },
+    "DisabledMiddleware": {
+      "const": false
+    },
+    "Effort": {
+      "description": "Requested reasoning effort, in increasing order. Each provider maps it\nonto the settings the configured model supports.",
+      "oneOf": [
+        {
+          "description": "Reasoning off, where the model can turn it off.",
+          "type": "string",
+          "const": "NONE"
+        },
+        {
+          "description": "The lowest reasoning level.",
+          "type": "string",
+          "const": "LOW"
+        },
+        {
+          "description": "A moderate reasoning level.",
+          "type": "string",
+          "const": "MEDIUM"
+        },
+        {
+          "description": "A high reasoning level.",
+          "type": "string",
+          "const": "HIGH"
+        },
+        {
+          "description": "Above `HIGH`, for models that offer it.",
+          "type": "string",
+          "const": "XHIGH"
+        },
+        {
+          "description": "The highest reasoning level the model offers.",
+          "type": "string",
+          "const": "MAX"
+        }
+      ]
+    },
+    "FieldRule": {
+      "description": "A rule for the value at an RFC 6901 JSON Pointer in a structured payload.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/PrivacyAction"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
+        },
+        "pointer": {
+          "description": "RFC 6901 JSON Pointer. Runtime validation limits it to 1024 UTF-8 bytes.",
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^(?:/(?:[^~/]|~[01])*)*$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "pointer",
+        "action"
+      ]
+    },
+    "GitSpec": {
+      "description": "Opt-in git access for a run. Without this block the script gets no\nworktree or merge calls.",
+      "type": "object",
+      "properties": {
+        "max_worktrees": {
+          "description": "Most worktrees the run may create.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "merge_into": {
+          "description": "Ref globs a merge may move, such as `orno/*`. Empty allows no merge.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "repo": {
+          "description": "Repository path, relative to the working directory.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "repo",
+        "max_worktrees"
+      ]
+    },
+    "JwtAlgorithm": {
+      "description": "Signing algorithms for `oauth_private_key_jwt`: the set the MCP client supports.",
+      "type": "string",
+      "enum": [
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384"
       ]
     },
     "McpAuthConfig": {
-      "description": "MCP HTTP authentication. `bearer` takes a single token; `basic`\ntakes `user`/`password`; `none` is the absence-of-auth sentinel and\nis equivalent to omitting the `auth` block.",
+      "description": "MCP HTTP authentication. `bearer` takes a single token; `basic`\ntakes `user`/`password`; the `oauth_*` kinds fetch their own token;\n`none` is the absence-of-auth sentinel and equals omitting `auth`.",
       "oneOf": [
         {
           "type": "object",
@@ -216,9 +732,10 @@
               "const": "bearer"
             },
             "token": {
-              "type": "string"
+              "$ref": "#/$defs/SecretString"
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind",
             "token"
@@ -232,16 +749,103 @@
               "const": "basic"
             },
             "password": {
-              "type": "string"
+              "$ref": "#/$defs/SecretString"
             },
             "user": {
               "type": "string"
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind",
             "user",
             "password"
+          ]
+        },
+        {
+          "description": "`OAuth` 2.0 client credentials with a shared secret. Orno discovers the\ntoken endpoint, fetches a token at startup and renews it on expiry.",
+          "type": "object",
+          "properties": {
+            "client_id": {
+              "type": "string"
+            },
+            "client_secret": {
+              "$ref": "#/$defs/SecretString"
+            },
+            "kind": {
+              "type": "string",
+              "const": "oauth_client_secret"
+            },
+            "resource": {
+              "description": "Token audience; defaults to the server url.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "scopes": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "client_id",
+            "client_secret"
+          ]
+        },
+        {
+          "description": "`OAuth` 2.0 client credentials proven by a signed JWT (RFC 7523).",
+          "type": "object",
+          "properties": {
+            "algorithm": {
+              "$ref": "#/$defs/JwtAlgorithm"
+            },
+            "audience": {
+              "description": "JWT `aud`; defaults to the issuer from the server's metadata.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "client_id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "oauth_private_key_jwt"
+            },
+            "private_key": {
+              "description": "PEM, RSA or EC; the key type must match `algorithm`.",
+              "$ref": "#/$defs/SecretString"
+            },
+            "resource": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "scopes": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "client_id",
+            "private_key",
+            "algorithm"
           ]
         },
         {
@@ -252,110 +856,19 @@
               "const": "none"
             }
           },
+          "additionalProperties": false,
           "required": [
             "kind"
           ]
         }
       ]
     },
-    "McpHttpConfig": {
+    "McpDefaults": {
+      "description": "Plan-wide defaults for MCP servers.",
       "type": "object",
       "properties": {
-        "auth": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/McpAuthConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "headers": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
-        },
-        "url": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "url"
-      ]
-    },
-    "McpServerConfig": {
-      "description": "MCP server declaration. Two transports in v0.1: stdio subprocess and\nHTTP.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "transport": {
-              "type": "string",
-              "const": "stdio"
-            }
-          },
-          "$ref": "#/$defs/McpStdioConfig",
-          "required": [
-            "transport"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "transport": {
-              "type": "string",
-              "const": "http"
-            }
-          },
-          "$ref": "#/$defs/McpHttpConfig",
-          "required": [
-            "transport"
-          ]
-        }
-      ]
-    },
-    "McpStdioConfig": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "description": "argv vector. Not passed through a shell.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "env": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
-        }
-      },
-      "required": [
-        "command"
-      ]
-    },
-    "Node": {
-      "description": "Built-in node kinds. v0.1 ships two variants — `Agent` and `Shell`.\nHTTP, parsing, and assertions happen inside agent tooling rather\nthan as sibling kinds.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "needs": {
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
-        },
-        "timeout": {
-          "description": "Per-node wall-clock budget in seconds. When elapsed\nbefore the executor returns, `Engine::dispatch_node` cancels via\n`tokio::time::timeout`, emits `Event::NodeTimedOut`, and records\n`NodeFailure::TimedOut` on the paired `NodeFinished`. `None` means\nno wall-clock budget on this node.",
+        "call_timeout_secs": {
+          "description": "Per-call `tools/call` timeout in seconds for servers that do not set\ntheir own; a server's value wins, then this, then 30.",
           "type": [
             "integer",
             "null"
@@ -364,85 +877,570 @@
           "minimum": 0
         }
       },
+      "additionalProperties": false
+    },
+    "McpServerConfig": {
+      "description": "MCP server declaration. Two transports in v0.1: stdio subprocess and\nHTTP.",
       "oneOf": [
         {
           "type": "object",
           "properties": {
-            "kind": {
+            "call_timeout_secs": {
+              "description": "Per-call `tools/call` timeout in seconds. Defaults to 30 when omitted.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "default": null,
+              "minimum": 0
+            },
+            "command": {
+              "description": "argv vector. Not passed through a shell.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "effect": {
+              "description": "Side effects of this server's tools. MCP tool annotations are not\nread: this is the only grant, and the default assumes both.",
+              "$ref": "#/$defs/DeclaredEffect"
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/SecretString"
+              },
+              "default": {}
+            },
+            "startup_timeout_secs": {
+              "description": "Seconds the whole startup (spawn or connect, then `tools/list`) may\ntake. Defaults to 30 when omitted.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "transport": {
               "type": "string",
-              "const": "agent"
+              "const": "stdio"
             }
           },
-          "$ref": "#/$defs/AgentNode",
+          "additionalProperties": false,
           "required": [
-            "kind"
+            "transport",
+            "command"
           ]
         },
         {
           "type": "object",
           "properties": {
-            "kind": {
+            "auth": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/McpAuthConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "call_timeout_secs": {
+              "description": "Per-call `tools/call` timeout in seconds. Defaults to 30 when omitted.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "default": null,
+              "minimum": 0
+            },
+            "effect": {
+              "description": "Side effects of this server's tools. MCP tool annotations are not\nread: this is the only grant, and the default assumes both.",
+              "$ref": "#/$defs/DeclaredEffect"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/SecretString"
+              },
+              "default": {}
+            },
+            "startup_timeout_secs": {
+              "description": "Seconds the whole startup (spawn or connect, then `tools/list`) may\ntake. Defaults to 30 when omitted.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "transport": {
               "type": "string",
-              "const": "shell"
+              "const": "http"
+            },
+            "url": {
+              "type": "string"
             }
           },
-          "$ref": "#/$defs/ShellNode",
+          "additionalProperties": false,
           "required": [
-            "kind"
+            "transport",
+            "url"
           ]
         }
-      ],
-      "required": [
-        "id"
       ]
     },
-    "OnParseError": {
-      "description": "What the loop does when the model returns malformed JSON for a\ntool-call argument payload.",
+    "MiddlewareConfig": {
+      "description": "Registry of the built-in plugins accepted by pipeline and agent declarations.",
+      "type": "object",
+      "properties": {
+        "cache_telemetry": {
+          "$ref": "#/$defs/CacheTelemetrySettingsDeclaration"
+        },
+        "command_filter": {
+          "$ref": "#/$defs/CommandFilterSettingsDeclaration"
+        },
+        "compression": {
+          "$ref": "#/$defs/CompressionSettingsDeclaration"
+        },
+        "context_budget": {
+          "$ref": "#/$defs/ContextBudgetSettingsDeclaration"
+        },
+        "pii": {
+          "$ref": "#/$defs/PiiSettingsDeclaration"
+        },
+        "prompt_cache": {
+          "$ref": "#/$defs/PromptCacheSettingsDeclaration"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OnHistoryOverflow": {
+      "description": "What the loop does with the turns it removes to keep the history\nunder `max_message_history_bytes`.",
       "oneOf": [
         {
-          "description": "Terminate the node with `AgentError::ParseFailed`.",
+          "description": "Drop the oldest turns until the history fits the cap.",
+          "type": "string",
+          "const": "truncate"
+        },
+        {
+          "description": "Drop the oldest turns until the history fits half the cap, ask the\nagent's model to summarize them, and put the summary (at most an\neighth of the cap) at the start of the history. The summary call is\ncharged to the token budget and recorded like any other LLM call.",
+          "type": "string",
+          "const": "summarize"
+        }
+      ]
+    },
+    "OnIterationLimit": {
+      "description": "What the loop does when it reaches `max_iterations`.",
+      "oneOf": [
+        {
+          "description": "Fail with `IterationLimitExceeded` if the last turn still calls tools.",
           "type": "string",
           "const": "fail"
         },
         {
-          "description": "Feed the parse error back as a tool-result message and loop once\nmore. Further parse errors terminate.",
+          "description": "Warn the model in the tool result before its last turn to answer\nwith what it has. A tool call on the last turn still fails.",
           "type": "string",
-          "const": "retry_once"
+          "const": "wrap_up"
         }
       ]
     },
-    "ShellNode": {
+    "PiiSettings": {
+      "description": "Privacy rules for structured fields and text.",
       "type": "object",
       "properties": {
-        "args": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FieldRule"
+          },
+          "maxItems": 64
+        },
+        "recognizers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Recognizer"
+          },
+          "maxItems": 64
+        }
+      },
+      "additionalProperties": false
+    },
+    "PiiSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PiiSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "Price": {
+      "description": "Model prices in USD per million tokens. Without a cache-read price,\ncached prompt tokens are charged at the input price.",
+      "type": "object",
+      "properties": {
+        "cache_read_usd_per_mtok": {
+          "description": "Price of prompt tokens served from the provider cache.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "cache_write_1h_usd_per_mtok": {
+          "description": "Price of prompt tokens written to the provider cache with the 1-hour\nTTL; unset means the input price. Anthropic charges 2x input.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "cache_write_usd_per_mtok": {
+          "description": "Price of prompt tokens written to the provider cache with the 5-minute\nTTL; unset means the input price. Anthropic charges 1.25x input.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "input_usd_per_mtok": {
+          "type": "number",
+          "format": "double"
+        },
+        "output_usd_per_mtok": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "input_usd_per_mtok",
+        "output_usd_per_mtok"
+      ]
+    },
+    "PrivacyAction": {
+      "description": "How a matching privacy rule handles the protected value.",
+      "type": "string",
+      "enum": [
+        "redact",
+        "block"
+      ]
+    },
+    "PromptCacheSettings": {
+      "description": "Ask providers whose prompt cache is opt-in to cache each request's prefix.",
+      "type": "object",
+      "properties": {
+        "ttl": {
+          "description": "How long a cached prefix lives after its last use. Omission is `5m`.",
+          "$ref": "#/$defs/CacheTtl"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PromptCacheSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PromptCacheSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "Recognizer": {
+      "description": "Bounded, local text recognizers.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/PrivacyAction"
+            },
+            "id": {
+              "type": "string",
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
+            },
+            "kind": {
+              "type": "string",
+              "const": "email"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/PrivacyAction"
+            },
+            "id": {
+              "type": "string",
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
+            },
+            "kind": {
+              "type": "string",
+              "const": "luhn"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/PrivacyAction"
+            },
+            "id": {
+              "type": "string",
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
+            },
+            "kind": {
+              "type": "string",
+              "const": "regex"
+            },
+            "pattern": {
+              "description": "Rust regex. Runtime validation limits it to 512 UTF-8 bytes.",
+              "type": "string",
+              "maxLength": 512,
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "action",
+            "pattern"
+          ]
+        }
+      ]
+    },
+    "RetryPolicy": {
+      "description": "Retries of a failed LLM call: up to `max_attempts` attempts in all, with\nexponential backoff from `base_delay_ms` capped at `max_delay_ms`. Which\nfailures are retried is fixed, not configurable.",
+      "type": "object",
+      "properties": {
+        "base_delay_ms": {
+          "description": "Delay before the first retry, in milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_attempts": {
+          "description": "Attempts including the first, 1 to 10.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_delay_ms": {
+          "description": "Upper bound on any single delay, in milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_attempts",
+        "base_delay_ms",
+        "max_delay_ms"
+      ]
+    },
+    "Root": {
+      "description": "One filesystem root of an agent. JSON takes a path (read-write) or\n`{ path, mode }`; an `rw` root prints as a plain path.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RootEntry"
+        }
+      ]
+    },
+    "RootEntry": {
+      "description": "A root with an explicit mode.",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/RootMode"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "mode"
+      ]
+    },
+    "RootMode": {
+      "description": "Whether an agent may write under a root or only read it.",
+      "oneOf": [
+        {
+          "description": "Read-only.",
+          "type": "string",
+          "const": "ro"
+        },
+        {
+          "description": "Read-write.",
+          "type": "string",
+          "const": "rw"
+        }
+      ]
+    },
+    "SandboxSpec": {
+      "description": "What a sandboxed child can reach. The system directories (`/usr`, `/etc`,\n`/bin`, `/lib*`) are always mounted read-only; everything else on the host\nis invisible unless listed here.",
+      "type": "object",
+      "properties": {
+        "network": {
+          "description": "Whether the child shares the host network. `false` leaves it with a\nloopback-only network namespace.",
+          "type": "boolean"
+        },
+        "ro": {
+          "description": "Paths mounted read-only. A relative path resolves against the working\ndirectory, like `policy.roots`.",
           "type": "array",
           "default": [],
           "items": {
             "type": "string"
           }
         },
-        "command": {
+        "rw": {
+          "description": "Paths mounted writable. Defaults to none. Resolved like `ro`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "network"
+      ]
+    },
+    "SearchPolicy": {
+      "description": "How `Grep` and `Glob` walk the roots.",
+      "type": "object",
+      "properties": {
+        "hidden": {
+          "description": "Visit hidden files and directories.",
+          "type": "boolean",
+          "default": false
+        },
+        "respect_ignore": {
+          "description": "Skip what `.gitignore` and `.ignore` files exclude.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "SecretRef": {
+      "description": "The handle form of a secret reference.",
+      "type": "object",
+      "properties": {
+        "$secret": {
+          "description": "Name declared in `export const secrets`.",
           "type": "string"
         },
-        "env": {
-          "description": "Environment variable overrides for the spawned child. The\nexecutor clears the inherited environment, restores a small\nallowlist of safe variables (`PATH`, `HOME`, etc.), then\napplies these entries on top so per-node values shadow the\nallowlist. Operator-supplied — not rendered through the\ntemplate engine.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
-        },
-        "stdin": {
-          "description": "Content to pipe into the child's stdin. Rendered through the\nsame template context as `command` and `args`. When `None`,\nstdin is closed (default) — matching the pre-stdin behavior so\nexisting pipelines keep working. When `Some`, even an empty\nstring is delivered so the child sees a pipe that closes at\nEOF rather than a closed handle.",
+        "prefix": {
+          "description": "Literal text put before the value, as in `Bearer <token>`.",
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         }
       },
+      "additionalProperties": false,
       "required": [
-        "command"
+        "$secret"
+      ]
+    },
+    "SecretString": {
+      "description": "Literal text, or the name of a secret whose value is supplied at run\nstart.",
+      "anyOf": [
+        {
+          "description": "`{\"$secret\": \"NAME\"}`.",
+          "$ref": "#/$defs/SecretRef"
+        },
+        {
+          "description": "Plain text, used as is.",
+          "type": "string"
+        }
+      ]
+    },
+    "SpecBudget": {
+      "description": "Run-level limits. The two required fields bound every run.",
+      "type": "object",
+      "properties": {
+        "max_agent_calls": {
+          "description": "Most agent calls the run may start.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_cmd_calls": {
+          "description": "Most command calls the run may start. `None` leaves them unbounded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "max_cost_usd": {
+          "description": "Spend in USD across every agent call. Needs a `price` on every agent.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "max_total_tokens": {
+          "description": "Tokens across every agent call. `None` leaves them unbounded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "timeout_secs": {
+          "description": "Wall-clock limit for the whole run, in seconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_agent_calls",
+        "timeout_secs"
       ]
     }
   }

@@ -1,17 +1,18 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use orno_core::pipeline;
-use orno_core::plan::plan_pipeline;
 
-pub fn run(path: &Path) -> Result<()> {
-    let pipeline = pipeline::load::load_from_path(path)
-        .with_context(|| format!("loading pipeline `{}`", path.display()))?;
-    let outputs = plan_pipeline(&pipeline)
-        .with_context(|| format!("planning pipeline `{}`", path.display()))?;
-    for output in &outputs {
-        let line = serde_json::to_string(output).context("serializing plan output")?;
-        println!("{line}");
-    }
+use super::run::{flags::RunFlags, secrets::host_env};
+use super::script;
+
+/// Prints the validated plan inspection as sorted, pretty JSON.
+pub async fn run(path: &Path, flags: &RunFlags) -> Result<()> {
+    let loaded = script::load_script(path, flags).await?;
+    let value = loaded
+        .spec
+        .to_plan_display_value_with_env(&loaded.secrets, &loaded.vm.declared().secrets, host_env)
+        .context("serializing the spec")?;
+    let pretty = serde_json::to_string_pretty(&value).context("serializing the spec")?;
+    println!("{pretty}");
     Ok(())
 }

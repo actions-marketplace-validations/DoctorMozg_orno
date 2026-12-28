@@ -1,29 +1,64 @@
 //! Small utilities used by more than one subsystem and not large enough
 //! to warrant their own module.
 
+pub(crate) mod child_env;
+pub(crate) mod child_guard;
+pub(crate) mod git;
+pub(crate) mod ids;
+pub(crate) mod json_bytes;
+pub(crate) mod json_scan;
+#[cfg(unix)]
+pub(crate) mod process_group;
 pub mod tape;
+#[cfg(test)]
+pub(crate) mod test_counters;
 
-pub use tape::{TapeReader, TapeWriter};
+pub use tape::TapeFile;
+#[cfg(test)]
+pub(crate) use tape::read_tape;
 
-/// Serialize a `serde_json::Value` with object keys in alphabetic order
-/// at every nesting level. Arrays preserve their element order; scalars
-/// are written via `serde_json::to_string` so escaping matches the
-/// canonical JSON profile (UTF-8, `\uXXXX` for control chars).
-///
-/// # Why this exists
-///
-/// Tape-key derivation in [`crate::llm::replay`] and
-/// [`crate::tool::record`] hashes the request payload to derive a
-/// stable replay key. Nested JSON objects in the payload — for example
-/// tool argument schemas produced by `schemars` — are not guaranteed
-/// to emit keys in the same order across crate versions. Without a
-/// canonical form a `schemars` minor bump silently invalidates every
-/// existing tape with no migration path. Sorting keys at the
-/// canonicalization step pins the hash input to the value's content,
-/// not its serialization accident.
-///
-/// The function is infallible because every leaf path is either an
-/// infallible scalar serialization or a recursive descent.
+/// Default cap on diagnostic excerpts in failure logs and event-stream excerpt fields (2 KiB).
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 2048;
+
+/// Parse the MCP namespace before discovery. Runtime expansion recognizes
+/// `mcp.<server>.*`; dots in concrete tool names belong to the tool, not the server.
+pub(crate) fn mcp_tool_parts(tool: &str) -> Option<(&str, &str)> {
+    let (server, name) = tool.strip_prefix("mcp.")?.split_once('.')?;
+    if server.is_empty() || server.contains('*') {
+        return None;
+    }
+    if name == "*" || (!name.contains('*') && name.split('.').all(|part| !part.is_empty())) {
+        return Some((server, name));
+    }
+    None
+}
+
+/// Render an error with its full `source()` chain. `thiserror`'s `Display`
+/// only emits the top-level variant, so a `NodeError::Execution` wrapping
+/// `AgentError::BudgetExceeded` would read as `node `digest` failed` and hide
+/// the budget breach the operator needs to see. Links are joined with `: `.
+pub(crate) fn render_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(src) = current {
+        out.push_str(": ");
+        out.push_str(&src.to_string());
+        current = src.source();
+    }
+    out
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+pub(crate) const fn is_zero_u64(count: &u64) -> bool {
+    *count == 0
+}
+
+/// Serialize a `serde_json::Value` with object keys sorted at every level.
+/// Tape keys hash this form, so a `schemars` bump that reorders tool-schema
+/// keys cannot invalidate recorded tapes.
 #[must_use]
 pub fn canonical_json(value: &serde_json::Value) -> String {
     let mut out = String::new();
@@ -72,63 +107,4 @@ fn write_canonical(out: &mut String, value: &serde_json::Value) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn object_keys_sorted_alphabetically() {
-        let v = json!({"b": 1, "a": 2, "c": 3});
-        assert_eq!(canonical_json(&v), r#"{"a":2,"b":1,"c":3}"#);
-    }
-
-    #[test]
-    fn nested_object_keys_sorted_at_every_level() {
-        let v = json!({"outer": {"z": 1, "a": 2}, "abc": {"y": [3, 1, 2]}});
-        // Top-level: abc < outer; nested: a < z; arrays preserve order.
-        assert_eq!(
-            canonical_json(&v),
-            r#"{"abc":{"y":[3,1,2]},"outer":{"a":2,"z":1}}"#,
-        );
-    }
-
-    #[test]
-    fn arrays_preserve_element_order() {
-        let v = json!([3, 1, 2, "x", null, true]);
-        assert_eq!(canonical_json(&v), r#"[3,1,2,"x",null,true]"#);
-    }
-
-    #[test]
-    fn equivalent_objects_with_different_insertion_order_yield_same_canonical_form() {
-        // The whole point of this utility: two payloads that mean the
-        // same thing but were built with different key insertion orders
-        // must hash to the same tape key.
-        let a = json!({"foo": 1, "bar": 2, "baz": {"k": [1, 2]}});
-        let b = json!({"baz": {"k": [1, 2]}, "bar": 2, "foo": 1});
-        assert_eq!(canonical_json(&a), canonical_json(&b));
-    }
-
-    #[test]
-    fn string_escaping_matches_serde_json() {
-        let v = json!({"msg": "line1\nline2\t\"quoted\""});
-        // Compare against serde_json's own escape form for the value.
-        let escaped = serde_json::to_string("line1\nline2\t\"quoted\"").unwrap();
-        let expected = format!(r#"{{"msg":{escaped}}}"#);
-        assert_eq!(canonical_json(&v), expected);
-    }
-
-    #[test]
-    fn null_bool_number_scalars_are_canonical() {
-        assert_eq!(canonical_json(&json!(null)), "null");
-        assert_eq!(canonical_json(&json!(true)), "true");
-        assert_eq!(canonical_json(&json!(false)), "false");
-        assert_eq!(canonical_json(&json!(42)), "42");
-        assert_eq!(canonical_json(&json!(-1.5)), "-1.5");
-    }
-
-    #[test]
-    fn empty_object_and_array_are_minimal() {
-        assert_eq!(canonical_json(&json!({})), "{}");
-        assert_eq!(canonical_json(&json!([])), "[]");
-    }
-}
+mod tests;

@@ -1,44 +1,73 @@
-//! Agent-loop seam. Every `kind: agent` node routes through an
-//! [`Agent`] implementation. The skeleton ships one impl,
+//! Agent-loop seam. Every agent call routes through an
+//! [`Agent`] implementation. The one impl is
 //! [`LoopAgent`], which drives the bounded iteration loop with tool
 //! dispatch and full five-dimension enforcement of the strictness
 //! contract.
 //!
 //! The seam lives in its own module so `NodeExecutor` stays focused on
-//! kind dispatch. `AgentExecutor` (`crate::node::agent`) is the adapter
+//! kind dispatch. [`crate::node::AgentExecutor`] is the adapter
 //! that converts `NodeRequest::Agent` into [`AgentRequest`] and an
 //! [`AgentOutput`] back into `NodeResponse` JSON.
 
+pub mod budget {
+    pub use crate::control::budget::BudgetScope;
+}
 pub mod loop_agent;
+mod publications;
+pub(crate) mod subagent;
 
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
-use crate::llm::Usage;
-use crate::pipeline::schema::AgentPolicy;
+use crate::llm::{
+    Effort, EffortResolution, EndpointOverride, OrnoChatMessage, StreamObserver, Usage,
+};
+use crate::middleware::ResolvedMiddleware;
+use crate::pipeline::schema::{AgentPolicy, Price, RetryPolicy, Root};
 
-pub use loop_agent::{LoopAgent, LoopAgentConfig};
+pub use crate::control::{BudgetScope, CancelHandle, CancelSignal, cancel_pair};
+pub use loop_agent::{
+    AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
+    NoopHooks,
+};
+pub(crate) use publications::{AgentPublications, finish_delegation};
 
-/// Input to an [`Agent`] call. Structurally mirrors
-/// `crate::node::AgentNodeRequest` but is independent of `NodeRequest`
-/// so the seam is not coupled to node dispatch — a future embedder can
-/// drive `Agent` directly without constructing a `NodeRequest`.
+/// Result of a tool call that was open when its run ended: seeded calls a
+/// previous run never answered, and calls a failed run never finished. Also stands
+/// in for a call that ran but whose result was withheld (privacy block, terminal
+/// tool error); callers must not assume it had no side effect.
+pub const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the tool call did not complete";
+
+/// Result recorded in the transcript for the `Respond` call that ended a run.
+pub const RESPOND_ACCEPTED_RESULT: &str = "accepted";
+
+/// Input to an [`Agent`] call. Close to `crate::node::AgentNodeRequest`
+/// but independent of `NodeRequest` so the seam is not coupled to node
+/// dispatch — a future embedder can drive `Agent` directly without
+/// constructing a `NodeRequest`.
 ///
 /// Immutable string fields (`provider`, `model`, `system`,
 /// `initial_prompt`) are `Arc<str>` / `Option<Arc<str>>` so cloning the
 /// struct per-iteration inside `LoopAgent::run` is a pointer bump rather
 /// than a heap allocation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AgentRequest {
     /// Named reference from the pipeline's `agents:` map. Kept for
     /// diagnostics and subagent-event correlation.
     pub agent_name: String,
-    /// First user message, already rendered.
+    /// New user message, already rendered. May be empty only when
+    /// `history` is not, to continue a conversation without a new turn.
     pub initial_prompt: Arc<str>,
+    /// Prior conversation the call continues, oldest first. Each `ToolCalls` message is followed
+    /// directly by one result per call; only the last turn may stay open, and its missing results
+    /// are closed with [`INTERRUPTED_TOOL_RESULT`]. Any other shape fails with `InvalidPolicy`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<OrnoChatMessage>,
     /// System prompt, already rendered. `None` when the agent config
     /// omits `system:`.
     pub system: Option<Arc<str>>,
@@ -46,31 +75,97 @@ pub struct AgentRequest {
     pub provider: Arc<str>,
     /// Provider-side model identifier.
     pub model: Arc<str>,
+    /// Reasoning effort from the agent configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// Strictness knobs. Enforced inside the agent impl.
     pub policy: AgentPolicy,
+    /// Effective middleware for this agent, resolved by the caller before the run.
+    #[serde(skip)]
+    pub middleware: Arc<ResolvedMiddleware>,
     /// Tool allowlist. Each name must match a `ToolHandler` registered
     /// on the driving [`LoopAgent`]; an unknown name terminates with
     /// [`AgentError::UnknownToolCalled`].
     pub allowed_tools: Vec<String>,
     /// Subagent recursion depth this request executes at. The root
-    /// `kind: agent` node runs at `0`; a subagent tool call entered
-    /// from a depth `N` agent dispatches the child at `N + 1`. Bounded
-    /// by `policy.max_subagent_depth`. Serialized with a default so old
+    /// agent calls runs at `0`; a subagent tool call entered
+    /// from a depth `N` agent dispatches the child at `N + 1`. Delegation
+    /// is gated by `policy.max_subagent_depth`, the remaining levels of
+    /// delegation. Serialized with a default so old
     /// in-memory construction sites stay source-compatible.
     #[serde(default)]
     pub depth: u32,
-    /// Parent loop's token counter, set by `SubagentHandler` when the
-    /// child loop is dispatched as a subagent tool call. Each LLM
-    /// response with `usage` in the child loop bumps the parent counter
-    /// in lockstep with the child's local counter, so the parent's
-    /// `policy.max_total_tokens` budget transitively covers child
-    /// subagent token spend (ADR 0023). `None` on the root request
-    /// constructed by `AgentExecutor` — the root has no parent.
-    /// Skipped on serialization because `Arc<AtomicU64>` is a runtime
-    /// shared handle, not a wire payload; record/replay reproduces the
-    /// counter graph by re-running the loop, not by serializing it.
+    /// Budget scope of the calling loop, set by `SubagentHandler` for a
+    /// child. The child's token and tool-call spend is charged up this
+    /// chain so every ancestor's limits hold. `None` on a root request.
+    /// A runtime handle, so it is never serialized.
     #[serde(skip)]
-    pub parent_token_counter: Option<Arc<AtomicU64>>,
+    pub parent_budget: Option<Arc<BudgetScope>>,
+    /// Roots of every ancestor that declared any, set by `SubagentHandler` for a
+    /// child. Each delegation is checked against every set, not only the
+    /// caller's. Empty on a root request; runtime state, so never serialized.
+    #[serde(skip)]
+    pub ancestor_roots: Vec<Arc<[Root]>>,
+    /// Schema the final answer must satisfy. When set, the agent exposes
+    /// the synthetic `Respond` tool and finishes through it.
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+    /// Rendered endpoint override for this agent's LLM calls. Carries
+    /// credentials, so it is never serialized.
+    #[serde(skip)]
+    pub endpoint: Option<Arc<EndpointOverride>>,
+    /// Effective retry policy of this agent's LLM calls, resolved by the caller.
+    /// Runtime configuration, so never serialized: request hashes stay stable.
+    #[serde(skip)]
+    pub retry: RetryPolicy,
+    /// When the call's or run's wall clock ends; copied onto every LLM request so a retry
+    /// wait reaching it is not taken. Runtime-only, so request hashes and tapes do not change.
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
+    /// Model price; `None` leaves this agent's calls without a cost.
+    #[serde(default)]
+    pub price: Option<Price>,
+    /// Embedder cancellation; a cancelled call closes its open calls as interrupted and fails
+    /// with [`AgentError::Cancelled`]. A runtime handle, so it is never serialized.
+    #[serde(skip)]
+    pub cancel: Option<CancelSignal>,
+    /// Receives the raw model text deltas of conversation turns, as trusted as
+    /// [`AgentOutput::content`] and not redacted. Summaries and calls under `pii` never stream.
+    #[serde(skip)]
+    pub stream: Option<Arc<dyn StreamObserver>>,
+    /// Worktree a workspace-bound call works in; `cmd.*` tools start there. `None` for an
+    /// unbound call. Runtime-only, so request hashes and tapes do not change.
+    #[serde(skip)]
+    pub workspace: Option<PathBuf>,
+}
+
+// Manual so the observer trait needs no `Debug`; it prints as present or absent.
+impl std::fmt::Debug for AgentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRequest")
+            .field("agent_name", &self.agent_name)
+            .field("initial_prompt", &self.initial_prompt)
+            .field("history", &self.history)
+            .field("system", &self.system)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("policy", &self.policy)
+            .field("middleware", &self.middleware)
+            .field("allowed_tools", &self.allowed_tools)
+            .field("depth", &self.depth)
+            .field("parent_budget", &self.parent_budget)
+            .field("ancestor_roots", &self.ancestor_roots)
+            .field("output_schema", &self.output_schema)
+            .field("endpoint", &self.endpoint)
+            .field("retry", &self.retry)
+            .field("deadline", &self.deadline)
+            .field("price", &self.price)
+            .field("cancel", &self.cancel)
+            .field("stream", &self.stream.is_some())
+            .field("workspace", &self.workspace)
+            .finish()
+    }
 }
 
 /// Successful agent-loop output. Returns the LLM's terminal text
@@ -89,29 +184,67 @@ pub struct AgentOutput {
     /// event stream.
     #[serde(default)]
     pub iterations: u32,
-    /// Cumulative token usage summed across every LLM turn in this
-    /// run. Zero when the transport did not report usage. Carried for
-    /// the same subagent-observability reason as `iterations`.
+    /// Cumulative raw provider token totals across every LLM turn in this
+    /// run and its subagents. Zero when the transport did not report usage.
     #[serde(default)]
     pub total_tokens: u64,
-    /// Node-scoped state tree produced by `SetState` calls during the
-    /// loop. `None` when the agent made no `SetState` calls or the
-    /// policy denied them — `AgentExecutor` elides the `state` field
-    /// from `nodes.<id>` serialization in that case so pipelines that
-    /// don't use the feature see no shape change.
+    /// Tokens charged against `max_total_tokens` across this run and its
+    /// subagents: `total_tokens` with cache reads at the agent's cache price.
+    #[serde(default)]
+    pub budget_tokens: u64,
+    /// Prompt tokens across this run and its subagents; part of `total_tokens`.
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Completion tokens across this run and its subagents; part of `total_tokens`.
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Prompt tokens served from a provider cache across this run and its subagents;
+    /// `pii` calls add none, and a `pii` agent reports zero.
+    #[serde(default, skip_serializing_if = "crate::util::is_zero_u64")]
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to a provider cache across this run and its subagents;
+    /// `pii` calls add none, and a `pii` agent reports zero.
+    #[serde(default, skip_serializing_if = "crate::util::is_zero_u64")]
+    pub cache_write_tokens: u64,
+    /// Spend in USD across this run and its subagents. `None` when the
+    /// agent has no `price`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    /// The effort the last conversation turn asked for and resolved to;
+    /// `None` when the agent requested no effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortResolution>,
+    /// State object produced by `SetState` calls during the loop. `None`
+    /// when the agent made no `SetState` calls or the policy denied them;
+    /// `AgentExecutor` then leaves `state` out of the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<serde_json::Value>,
+    /// Validated `Respond` arguments when the request carried an
+    /// `output_schema`; `content` is then this value serialized compactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<serde_json::Value>,
 }
 
-/// Agent-loop contract. Every `kind: agent` node executes through an
+/// What an [`Agent`] call returns, on success and on failure. A call that
+/// fails before any model reply still records its prompt and resume results.
+#[derive(Debug)]
+#[must_use = "the transcript and result of an agent call"]
+pub struct AgentRun {
+    /// Messages the call added, so `history` followed by `transcript` is a valid next `history`.
+    /// Same copies the model saw, minus reasoning privacy would change (altered signed blocks fail
+    /// replay): text parts, text-bearing `Block`s, and all such blocks once a text part is dropped.
+    pub transcript: Vec<OrnoChatMessage>,
+    /// The final answer, or why the call failed.
+    pub result: Result<AgentOutput, AgentError>,
+}
+
+/// Agent-loop contract. Every agent call executes through an
 /// implementation of this trait. The `run_id` / `node_id` pair scopes
 /// events the impl emits into the shared `EventSink`.
 #[async_trait]
 pub trait Agent: Send + Sync {
-    async fn run(
-        &self,
-        run_id: &str,
-        node_id: &str,
-        req: AgentRequest,
-    ) -> Result<AgentOutput, AgentError>;
+    async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun;
 }
+
+#[cfg(test)]
+mod tests;

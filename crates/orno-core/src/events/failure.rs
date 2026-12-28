@@ -1,59 +1,35 @@
 //! Typed failure payloads attached to `Event::NodeFinished` and
-//! `Event::LlmRequestFailed`, plus the `SkipReason` / `BudgetKind`
-//! discriminators used by related events.
+//! `Event::LlmRequestFailed`, plus the `BudgetKind` discriminator used by
+//! related events.
 //!
 //! Split out of `mod.rs` so the `Event` enum and its failure detail
 //! types can evolve independently. The `from_llm_error` classifier
 //! lives next to `LlmFailure` so the variant set and its mapping from
 //! `LlmError` stay wired together.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::truncate_excerpt;
-
-/// Why a node never ran. Expanded as new skip cases appear
-/// (branch failure, explicit `when:` gate, etc.).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum SkipReason {
-    /// An upstream node this node transitively depended on
-    /// finished with `ok: false`.
-    DependencyFailed { upstream: String },
-}
-
-/// Which budget dimension the agent exhausted. Carried on
-/// `NodeFailure::BudgetExceeded` so downstream alerting can distinguish
-/// a token-count breach from a tool-call-count breach.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum BudgetKind {
-    /// `max_total_tokens` was exceeded across the iteration history.
-    Tokens,
-    /// `max_tool_calls` was exceeded within the run.
-    ToolCalls,
-}
+use super::Redactor;
+use super::redactor::Keep;
+pub(crate) use crate::vocab::NOT_LISTED_REASON;
+pub use crate::vocab::{BudgetKind, ToolDenialCode};
 
 /// Why a node finished with `ok: false`. Carried on
 /// `Event::NodeFinished` so downstream consumers see the cause without
-/// reconstructing it from stderr or `tracing` JSON. Strict-loop
-/// dimensions (`BudgetExceeded`, `IterationLimitExceeded`,
-/// `ToolDenied`, …) land here as those subsystems come online.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// reconstructing it from stderr or `tracing` JSON. Agent strictness
+/// terminations (`IterationLimitExceeded`, `BudgetExceeded`, `ToolDenied`)
+/// get typed variants; every other agent error is an `ExecutorError`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum NodeFailure {
     /// No `NodeExecutor` was registered for the node's kind. A
-    /// configuration mismatch between the YAML and the embedder's
-    /// registry — never a child-process or transport problem.
+    /// configuration mismatch in the embedder's registry — never a
+    /// child-process or transport problem.
     /// The field is `node_kind` (not `kind`) because `kind` is the
     /// serde tag discriminator on this enum.
     NoExecutorRegistered { node_kind: String },
-    /// `MiniJinja` rendering of the node's request failed (unknown
-    /// variable, malformed expression, type mismatch). The full
-    /// `anyhow`-style chain is rendered so root cause is visible.
-    TemplateRenderFailed { error: String },
     /// The executor returned `Err`. Covers process-spawn failures,
     /// transport errors, and any other pre-output failure path the
     /// executor surfaces. The error chain is rendered with `{:#}`.
@@ -61,9 +37,8 @@ pub enum NodeFailure {
     /// The executor returned `Ok`, but its payload signaled failure
     /// (today, only shell with non-zero `exit_code`). `stderr_tail`
     /// preserves the trailing window of captured stderr bounded by
-    /// `EngineConfig.max_output_bytes`; the full payload is also
-    /// recorded into the per-run `Context` under `node.<id>.*` so
-    /// downstream templates can read the unbounded form.
+    /// `RunnerConfig.max_output_bytes`; a command call resolves in the
+    /// script with the unbounded `stderr`.
     ///
     /// On Unix, a process killed by a signal reports
     /// `signal = Some(n)` (the signal number, e.g. `9` for SIGKILL,
@@ -79,25 +54,148 @@ pub enum NodeFailure {
     },
     /// The agent exhausted `max_iterations` without reaching a `stop`
     /// finish reason. The final LLM call returned a tool-call turn and
-    /// the loop could not continue.
+    /// the loop could not continue. Emitted for
+    /// `AgentError::IterationLimitExceeded`.
     IterationLimitExceeded { max_iterations: u32 },
     /// A running budget (`max_total_tokens` or `max_tool_calls`) was
     /// exceeded. `budget_kind` discriminates which dimension breached.
     /// The field is `budget_kind` (not `kind`) because `kind` is the
     /// serde tag discriminator on this enum, mirroring the
-    /// `NoExecutorRegistered { node_kind }` convention above.
+    /// `NoExecutorRegistered { node_kind }` convention above. Emitted for
+    /// `AgentError::BudgetExceeded`.
     BudgetExceeded { budget_kind: BudgetKind },
-    /// A tool call was denied by the policy gate (`allow_mutations`,
-    /// `allow_network`, domain lists). Effect-based denials are fed
-    /// back to the model as a tool-result string; this variant is
-    /// available for future strict-mode use.
-    ToolDenied { tool_name: String, reason: String },
-    /// The node did not return before `Node.timeout` elapsed.
-    /// `limit_secs` echoes the declared budget. The preceding
-    /// `Event::NodeTimedOut` envelope carries the measured
-    /// `elapsed_ms`; this variant stays minimal so `NodeFailure`
-    /// keeps its one-cause-per-variant shape.
-    TimedOut { limit_secs: u64 },
+    /// A tool refusal ended the agent loop: a tool missing from
+    /// `allowed_tools`, or a handler's terminal `ToolError::Denied` (path
+    /// jail, Bash `cwd` without roots, sandbox start, `WebFetch` URL check).
+    /// Effect and domain denials stay non-terminal and only appear as
+    /// `Event::ToolDenied`. `tool_name` is the declared name; `reason` is
+    /// redacted and head-truncated to the node output cap.
+    ToolDenied {
+        tool_name: String,
+        reason: String,
+        reason_code: ToolDenialCode,
+    },
+    /// The agent's `output_schema` correction budget ran out without a
+    /// valid `Respond` call. `errors` are the last attempt's violations,
+    /// redacted and bounded. Emitted for `AgentError::OutputSchemaViolation`.
+    OutputSchemaViolation { errors: Vec<String> },
+    /// Local privacy rules refused the requested operation.
+    PrivacyBlocked,
+    /// The protected provider request could not fit its context window.
+    ContextOverflow { reason: String },
+    /// The node did not return before its timeout elapsed.
+    /// `limit_secs` echoes the declared budget; the preceding
+    /// `Event::NodeTimedOut` envelope carries the measured `elapsed_ms`.
+    /// A shell node also reports the tail of the stderr it wrote before
+    /// it was killed, bounded and redacted like `NodePayloadFailure`.
+    TimedOut {
+        limit_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_tail: Option<String>,
+    },
+    /// The call was still in flight when its run ended (budget breach,
+    /// uncaught throw, interrupt), so it was aborted. `reason` says why the
+    /// run ended.
+    Cancelled { reason: String },
+}
+
+/// Why a JS run finished with `ok: false`. Carried on `Event::RunFinished`
+/// so a reader of the last line sees the cause without the node events.
+/// Free-text fields are redacted and bounded.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunFailure {
+    /// `run()` threw, or returned a rejected promise. `stack_tail` is the
+    /// last lines of the JS stack.
+    Exception { message: String, stack_tail: String },
+    /// A run-level `budget` limit was crossed; in-flight calls were aborted.
+    /// `budget_kind` follows the `NodeFailure::BudgetExceeded` convention.
+    BudgetExceeded { budget_kind: BudgetKind },
+    /// `run()` resolved to a value that is not JSON-serializable.
+    InvalidOutput { reason: String },
+    /// The script hit the VM's heap limit.
+    MemoryLimit { limit_bytes: u64 },
+    /// The VM or the host failed for a reason that is not the script's fault.
+    Internal { message: String },
+    /// A replayed run asked for a call its recording does not hold, or
+    /// holds with a different request.
+    ReplayMiss { node_id: String, reason: String },
+    /// An MCP server failed to start or handshake, so `run()` never ran.
+    McpServerFailed { server: String, reason: String },
+}
+
+impl NodeFailure {
+    /// One line a script author can read: what failed and with which value.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoExecutorRegistered { node_kind } => {
+                format!("no executor is registered for `{node_kind}`")
+            },
+            Self::ExecutorError { error } => error.clone(),
+            Self::NodePayloadFailure {
+                exit_code,
+                signal,
+                stderr_tail,
+            } => {
+                let how = match (exit_code, signal) {
+                    (Some(code), _) => format!("exited with code {code}"),
+                    (None, Some(signal)) => format!("was killed by signal {signal}"),
+                    (None, None) => "failed".to_string(),
+                };
+                match stderr_tail.as_deref().filter(|t| !t.is_empty()) {
+                    Some(tail) => format!("{how}: {tail}"),
+                    None => how,
+                }
+            },
+            Self::IterationLimitExceeded { max_iterations } => {
+                format!("the agent used all {max_iterations} iterations without finishing")
+            },
+            Self::BudgetExceeded { budget_kind } => {
+                format!("the {budget_kind} budget was exceeded")
+            },
+            Self::ToolDenied {
+                tool_name, reason, ..
+            } => {
+                format!("tool `{tool_name}` was denied: {reason}")
+            },
+            Self::OutputSchemaViolation { errors } => {
+                format!(
+                    "the answer did not match output_schema: {}",
+                    errors.join("; ")
+                )
+            },
+            Self::PrivacyBlocked => "agent blocked by privacy policy".to_string(),
+            Self::ContextOverflow { reason } => reason.clone(),
+            Self::TimedOut { limit_secs, .. } => format!("timed out after {limit_secs}s"),
+            Self::Cancelled { reason } => format!("cancelled: {reason}"),
+        }
+    }
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exception { message, .. } => write!(f, "run() threw: {message}"),
+            Self::BudgetExceeded { budget_kind } => {
+                write!(f, "the run budget was exceeded ({budget_kind})")
+            },
+            Self::InvalidOutput { reason } => {
+                write!(f, "run() returned an unusable value: {reason}")
+            },
+            Self::MemoryLimit { limit_bytes } => {
+                write!(f, "the script exceeded the {limit_bytes}-byte memory limit")
+            },
+            Self::Internal { message } => f.write_str(message),
+            Self::ReplayMiss { node_id, reason } => {
+                write!(f, "replay cannot answer call `{node_id}`: {reason}")
+            },
+            Self::McpServerFailed { server, reason } => {
+                write!(f, "MCP server `{server}` failed to start: {reason}")
+            },
+        }
+    }
 }
 
 /// Why an LLM transport call failed. Carried on
@@ -108,17 +206,18 @@ pub enum NodeFailure {
 /// `crate::error::LlmError`; new error kinds get matching variants
 /// here, with `Other` as the catch-all so non-matching inputs degrade
 /// to a string rather than disappearing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LlmFailure {
-    /// HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.
+    /// HTTP 401/403. A missing key is a pre-flight `ConfigError`, not this.
     /// Provider name is not duplicated here — the parent event
     /// already carries it.
     AuthFailed,
-    /// HTTP 429. Callers may want to retry; v0.1 does not retry.
+    /// HTTP 429 that is not a spend limit (that is an `ApiError`). Reported only
+    /// after the call's `retry` attempts are spent.
     RateLimited,
-    /// HTTP 404 on the chat endpoint. Usually a model-name typo.
+    /// HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`.
     ModelNotFound,
     /// Any other HTTP failure. `body_excerpt` is bounded by the
     /// engine's `max_output_bytes` (the same cap that bounds shell
@@ -131,9 +230,6 @@ pub enum LlmFailure {
     ConfigError { message: String },
     /// Provider returned a payload the adapter could not parse.
     ParseError { message: String },
-    /// Replay tape miss — the caller is running against a tape from a
-    /// different pipeline, or the tape is incomplete.
-    ReplayMiss { key: String },
     /// Catch-all for legacy `LlmError` variants (`Rejected`,
     /// `NotImplemented`) and any future `#[non_exhaustive]` additions
     /// that have not yet earned a typed wire variant. Carries the
@@ -145,278 +241,47 @@ impl LlmFailure {
     /// Classify an `LlmError` into the wire-format `LlmFailure` for
     /// `Event::LlmRequestFailed`. Lives here next to the type so the
     /// classifier evolves with the variant set rather than drifting in
-    /// a sibling module. `body_excerpt_max_bytes` bounds the body
-    /// captured into `ApiError` — pass the engine's
-    /// `EngineConfig.max_output_bytes` so the truncation policy
-    /// matches shell stderr tails.
+    /// a sibling module. `body_excerpt_max_bytes` bounds every free-text
+    /// diagnostic field (`ApiError`, `Transport`, `ConfigError`,
+    /// `ParseError`, `Other`) — pass the run's
+    /// `RunnerConfig.max_output_bytes` so the truncation policy matches
+    /// shell stderr tails. Every free-text field passes through `redactor`
+    /// before bounding: provider bodies and transport errors can echo
+    /// request headers.
     #[must_use]
-    pub fn from_llm_error(err: &crate::error::LlmError, body_excerpt_max_bytes: usize) -> Self {
+    pub fn from_llm_error(
+        err: &crate::error::LlmError,
+        redactor: &Redactor,
+        body_excerpt_max_bytes: usize,
+    ) -> Self {
         use crate::error::LlmError;
+        let bound = |s: &str| redactor.redact_bounded(s, body_excerpt_max_bytes, Keep::Head);
         match err {
             LlmError::AuthFailed { .. } => Self::AuthFailed,
             LlmError::RateLimited { .. } => Self::RateLimited,
             LlmError::ModelNotFound { .. } => Self::ModelNotFound,
             LlmError::ApiError { status, body, .. } => Self::ApiError {
                 status: *status,
-                body_excerpt: truncate_excerpt(body, body_excerpt_max_bytes),
+                body_excerpt: bound(body),
             },
             LlmError::Transport(source) => Self::Transport {
-                error: format!("{source:#}"),
+                error: bound(&crate::util::render_error_chain(source.as_ref())),
             },
             LlmError::ConfigError(message) => Self::ConfigError {
-                message: message.clone(),
+                message: bound(message),
             },
             LlmError::ParseError(message) => Self::ParseError {
-                message: message.clone(),
+                message: bound(message),
             },
-            LlmError::ReplayMiss { key } => Self::ReplayMiss { key: key.clone() },
-            // `Rejected`, `NotImplemented`, and any future non-exhaustive
-            // additions land here. Render the full chain so the cause is
-            // preserved even without a typed variant yet.
+            // `Rejected` and any future non-exhaustive additions land here.
+            // Render the full chain so the cause is preserved even without a
+            // typed variant yet.
             other => Self::Other {
-                message: format!("{other:#}"),
+                message: bound(&crate::util::render_error_chain(other)),
             },
-        }
-    }
-
-    /// Reconstruct an `LlmError` from a recorded `LlmFailure`. The
-    /// inverse of [`Self::from_llm_error`] used by `ReplayTransport` so
-    /// a tape entry that captured a failed call replays as the same
-    /// error class the live call produced. `provider` and `model` are
-    /// supplied by the caller from the originating request because the
-    /// on-the-wire form omits them — the parent `Event::LlmRequestFailed`
-    /// envelope carries the same context.
-    ///
-    /// `LlmFailure::Other` round-trips to `LlmError::Rejected` rather
-    /// than its original variant: `Other` is the catch-all for legacy
-    /// kinds (`NotImplemented`, `Rejected`) that the typed variant set
-    /// has not yet absorbed, so the inverse degrades to `Rejected` —
-    /// the closest-matching legacy variant — with the rendered chain
-    /// preserved as the message.
-    #[must_use]
-    pub fn to_llm_error(&self, provider: &str, model: &str) -> crate::error::LlmError {
-        use crate::error::LlmError;
-        match self {
-            Self::AuthFailed => LlmError::AuthFailed {
-                provider: provider.to_string(),
-            },
-            Self::RateLimited => LlmError::RateLimited {
-                provider: provider.to_string(),
-            },
-            Self::ModelNotFound => LlmError::ModelNotFound {
-                provider: provider.to_string(),
-                model: model.to_string(),
-            },
-            Self::ApiError {
-                status,
-                body_excerpt,
-            } => LlmError::ApiError {
-                provider: provider.to_string(),
-                status: *status,
-                body: body_excerpt.clone(),
-            },
-            Self::Transport { error } => {
-                LlmError::Transport(Box::new(ReplayedTransportError(error.clone())))
-            },
-            Self::ConfigError { message } => LlmError::ConfigError(message.clone()),
-            Self::ParseError { message } => LlmError::ParseError(message.clone()),
-            Self::ReplayMiss { key } => LlmError::ReplayMiss { key: key.clone() },
-            Self::Other { message } => LlmError::Rejected(message.clone()),
         }
     }
 }
-
-/// Newtype that satisfies `Box<dyn Error + Send + Sync>` for
-/// `LlmError::Transport`. Wraps the recorded error string from
-/// `LlmFailure::Transport` so a replayed transport failure surfaces
-/// through the same trait-object-shaped slot as a live one.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct ReplayedTransportError(String);
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::LlmError;
-
-    #[test]
-    fn classifies_auth_rate_limit_and_model_not_found_without_carrying_provider() {
-        // Provider is on the parent event already; classification must
-        // not duplicate it on the wire.
-        assert!(matches!(
-            LlmFailure::from_llm_error(
-                &LlmError::AuthFailed {
-                    provider: "openai".into()
-                },
-                512,
-            ),
-            LlmFailure::AuthFailed,
-        ));
-        assert!(matches!(
-            LlmFailure::from_llm_error(
-                &LlmError::RateLimited {
-                    provider: "openai".into()
-                },
-                512,
-            ),
-            LlmFailure::RateLimited,
-        ));
-        assert!(matches!(
-            LlmFailure::from_llm_error(
-                &LlmError::ModelNotFound {
-                    provider: "openai".into(),
-                    model: "gpt-9".into(),
-                },
-                512,
-            ),
-            LlmFailure::ModelNotFound,
-        ));
-    }
-
-    #[test]
-    fn api_error_truncates_body_to_configured_cap() {
-        // Body excerpts must respect the engine's max_output_bytes so a
-        // provider that returns megabytes of debug HTML does not flood
-        // the event log.
-        let big = "x".repeat(10_000);
-        let f = LlmFailure::from_llm_error(
-            &LlmError::ApiError {
-                provider: "anthropic".into(),
-                status: 502,
-                body: big,
-            },
-            64,
-        );
-        match f {
-            LlmFailure::ApiError {
-                status,
-                body_excerpt,
-            } => {
-                assert_eq!(status, 502);
-                assert!(
-                    body_excerpt.ends_with('…'),
-                    "marker missing: {body_excerpt}"
-                );
-                assert!(
-                    body_excerpt.len() <= 64 + '…'.len_utf8(),
-                    "excerpt larger than cap+marker: {} bytes",
-                    body_excerpt.len(),
-                );
-            },
-            other => panic!("expected ApiError, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn legacy_variants_fall_through_to_other_with_chain_preserved() {
-        // `Rejected`, `NotImplemented`, and future non-exhaustive
-        // additions degrade to `Other { message }` rather than getting
-        // dropped. The Display chain must round-trip so a downstream
-        // operator can still see the cause.
-        let f = LlmFailure::from_llm_error(&LlmError::Rejected("payload too large".into()), 512);
-        match f {
-            LlmFailure::Other { message } => {
-                assert!(
-                    message.contains("payload too large"),
-                    "lost cause: {message}"
-                );
-            },
-            other => panic!("expected Other, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn round_trips_typed_variants_through_to_llm_error() {
-        // Replay reconstructs an `LlmError` from a recorded failure;
-        // the inverse must preserve the variant class so the agent
-        // loop sees the same error shape live and on replay.
-        type Case = (LlmFailure, fn(&LlmError) -> bool);
-        let cases: Vec<Case> = vec![
-            (
-                LlmFailure::AuthFailed,
-                |e| matches!(e, LlmError::AuthFailed { provider } if provider == "openai"),
-            ),
-            (
-                LlmFailure::RateLimited,
-                |e| matches!(e, LlmError::RateLimited { provider } if provider == "openai"),
-            ),
-            (LlmFailure::ModelNotFound, |e| {
-                matches!(e, LlmError::ModelNotFound { provider, model }
-                    if provider == "openai" && model == "gpt-x")
-            }),
-            (
-                LlmFailure::ApiError {
-                    status: 502,
-                    body_excerpt: "bad gateway".into(),
-                },
-                |e| {
-                    matches!(e, LlmError::ApiError { status, body, .. }
-                        if *status == 502 && body == "bad gateway")
-                },
-            ),
-            (
-                LlmFailure::ConfigError {
-                    message: "missing key".into(),
-                },
-                |e| matches!(e, LlmError::ConfigError(m) if m == "missing key"),
-            ),
-            (
-                LlmFailure::ParseError {
-                    message: "bad json".into(),
-                },
-                |e| matches!(e, LlmError::ParseError(m) if m == "bad json"),
-            ),
-            (
-                LlmFailure::ReplayMiss { key: "abc".into() },
-                |e| matches!(e, LlmError::ReplayMiss { key } if key == "abc"),
-            ),
-        ];
-        for (failure, check) in cases {
-            let err = failure.to_llm_error("openai", "gpt-x");
-            assert!(
-                check(&err),
-                "round-trip failed for {failure:?}: got {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn transport_variant_round_trips_with_message_preserved() {
-        // The boxed `Transport` source loses its concrete type on
-        // recording; replay must still carry the rendered cause through
-        // `Display` so downstream tracing sees the same message.
-        let failure = LlmFailure::Transport {
-            error: "connection reset by peer".into(),
-        };
-        let err = failure.to_llm_error("anthropic", "claude-x");
-        match err {
-            LlmError::Transport(source) => {
-                assert!(
-                    format!("{source}").contains("connection reset by peer"),
-                    "transport message lost on round-trip: {source}",
-                );
-            },
-            other => panic!("expected Transport, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn other_variant_round_trips_to_rejected_with_message_preserved() {
-        // Catch-all `Other` degrades to `Rejected` (the closest legacy
-        // variant) rather than disappearing; the rendered chain must
-        // survive so the cause is not silently dropped.
-        let failure = LlmFailure::Other {
-            message: "unrecognized failure mode".into(),
-        };
-        let err = failure.to_llm_error("openai", "gpt-x");
-        match err {
-            LlmError::Rejected(msg) => {
-                assert!(
-                    msg.contains("unrecognized failure mode"),
-                    "Other message lost: {msg}",
-                );
-            },
-            other => panic!("expected Rejected, got {other:?}"),
-        }
-    }
-}
+mod tests;

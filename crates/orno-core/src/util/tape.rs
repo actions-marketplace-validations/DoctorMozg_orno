@@ -1,277 +1,246 @@
-//! Generic NDJSON tape I/O for the LLM and tool record/replay layers.
-//!
-//! Both layers persist their entries as newline-delimited JSON: one serialized
-//! struct per line, created with `O_EXCL` so stale tapes cannot be silently
-//! overwritten, and fsynced on flush so a power cut cannot corrupt the bounded
-//! non-determinism guarantee.
-//!
-//! `TapeWriter<T>` and `TapeReader<T>` centralize that file-I/O contract.
-//! Migration of `llm/recording.rs`, `llm/replay.rs`, `tool/record.rs`, and
-//! `tool/replay.rs` to use these types is deferred — the LLM layer requires a
-//! redactor step between serialize and write, and the tool layer uses an
-//! `Arc<Mutex<BufWriter>>` for shared-tape writers across handlers; both need
-//! design work before the inlined boilerplate can be replaced.
+//! NDJSON tape I/O for run recordings.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::marker::PhantomData;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Append-only NDJSON tape writer. Each call to [`TapeWriter::write`]
-/// serializes one entry and appends it to the underlying `BufWriter`.
-/// Call [`TapeWriter::flush`] after the run to push buffered bytes to
-/// kernel and fsync to stable storage.
-///
-/// Created with `O_EXCL` — the path must not already exist. This
-/// prevents a pre-created symlink at the tape path from redirecting
-/// writes to an attacker-controlled location, and forces the caller
-/// to make an explicit decision when a stale tape sits at the path.
-pub struct TapeWriter<T> {
-    writer: BufWriter<File>,
-    path: PathBuf,
-    _phantom: PhantomData<T>,
+type IoHook = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
+/// Checkpoints reached while loading a replay tape in scheduler tests.
+#[cfg(all(test, unix, feature = "script"))]
+pub(crate) enum ReplayLoadCheckpoint {
+    CrashTail(u64),
+    Scheduled(usize),
 }
 
-// `BufWriter<File>` does not implement `Debug`, so derive cannot cover this.
-impl<T> std::fmt::Debug for TapeWriter<T> {
+#[cfg(all(test, unix, feature = "script"))]
+pub(crate) type ReplayLoadProbe = Arc<dyn Fn(ReplayLoadCheckpoint) + Send + Sync>;
+
+#[cfg(all(test, unix, feature = "script"))]
+tokio::task_local! {
+    pub(crate) static REPLAY_LOAD_PROBE: ReplayLoadProbe;
+}
+
+/// Fault and timing injection for tape I/O tests across crate boundaries.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TapeIoHooks {
+    pub before_open: Option<IoHook>,
+    pub before_append: Option<IoHook>,
+    pub before_sync: Option<IoHook>,
+}
+
+/// Tape output created exclusively with mode 0600 on Unix.
+pub struct TapeFile {
+    path: PathBuf,
+    writer: Mutex<Writer>,
+    hooks: TapeIoHooks,
+}
+
+struct Writer {
+    file: File,
+    failed: Option<std::io::Error>,
+}
+
+impl Writer {
+    fn write(
+        &mut self,
+        operation: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if self.failed.is_none() {
+            self.failed = operation(&mut self.file).err();
+        }
+        match &self.failed {
+            Some(error) => Err(copy_io_error(error)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Debug for TapeFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TapeWriter")
+        f.debug_struct("TapeFile")
             .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: Serialize> TapeWriter<T> {
-    /// Create a new tape at `path`, failing if the file already exists.
-    pub fn create(path: impl Into<PathBuf>) -> Result<Self, std::io::Error> {
+impl TapeFile {
+    /// Create a new tape at `path`, failing if the path already exists.
+    #[cfg(test)]
+    pub fn create(path: impl Into<PathBuf>) -> std::io::Result<Self> {
+        Self::create_with_hooks(path, TapeIoHooks::default())
+    }
+
+    /// Create a new tape with injectable I/O checkpoints.
+    #[doc(hidden)]
+    pub fn create_with_hooks(
+        path: impl Into<PathBuf>,
+        hooks: TapeIoHooks,
+    ) -> std::io::Result<Self> {
         let path = path.into();
+        run_hook(hooks.before_open.as_ref())?;
         let mut opts = OpenOptions::new();
-        // O_EXCL: prevent symlink races and stale-tape silent reuse.
-        opts.write(true).create_new(true);
+        opts.append(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // Tape files capture full request/response payloads —
-            // they must not be world-readable on shared hosts.
             opts.mode(0o600);
         }
         let file = opts.open(&path)?;
         Ok(Self {
-            writer: BufWriter::new(file),
             path,
-            _phantom: PhantomData,
+            writer: Mutex::new(Writer { file, failed: None }),
+            hooks,
         })
     }
 
-    /// Path the tape is being written to. Primarily useful for tests
-    /// that need to round-trip through a [`TapeReader`].
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Serialize one complete line before writing it to the OS page cache.
+    pub fn append<T: Serialize>(&self, entry: &T) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(entry)
+            .map_err(|error| std::io::Error::other(format!("tape serialize failed: {error}")))?;
+        line.push(b'\n');
+        self.with_writer(|file| {
+            run_hook(self.hooks.before_append.as_ref())?;
+            file.write_all(&line)
+        })
     }
 
-    /// Serialize `entry` and append it as a single NDJSON line.
-    pub fn write(&mut self, entry: &T) -> Result<(), std::io::Error> {
-        let line = serde_json::to_string(entry)
-            .map_err(|e| std::io::Error::other(format!("tape serialize failed: {e}")))?;
-        writeln!(self.writer, "{line}")
+    /// Durably synchronize all completed appends or report the first I/O failure.
+    pub fn flush(&self) -> std::io::Result<()> {
+        self.with_writer(|file| {
+            run_hook(self.hooks.before_sync.as_ref())?;
+            file.sync_all()
+        })
     }
 
-    /// Flush buffered bytes to kernel and fsync to stable storage.
-    ///
-    /// A plain `BufWriter::flush` pushes bytes to the OS page cache but
-    /// does not guarantee durability across a power cut. `sync_all` closes
-    /// that gap so replay always sees a fully-written tape.
-    pub fn flush(&mut self) -> Result<(), std::io::Error> {
-        self.writer.flush()?;
-        self.writer.get_mut().sync_all()
+    fn with_writer(
+        &self,
+        operation: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.writer
+            .lock()
+            .map_err(|_| std::io::Error::other("tape writer panicked"))?
+            .write(operation)
     }
 }
 
-/// NDJSON tape reader. Loads all entries up-front from a tape file,
-/// parsing each line into `T`. A corrupt line surfaces as a structured
-/// error that names the file path and the 1-indexed line number so
-/// operators can identify exactly which entry is broken.
-///
-/// Entries are returned as a flat `Vec<T>` — the caller is responsible
-/// for any keying, deduplication, or FIFO-per-key indexing it needs.
-pub struct TapeReader<T> {
-    _phantom: PhantomData<T>,
+pub(crate) fn copy_io_error(error: &std::io::Error) -> std::io::Error {
+    match error.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        None => std::io::Error::new(error.kind(), error.to_string()),
+    }
 }
 
-impl<T: DeserializeOwned> TapeReader<T> {
-    /// Load all entries from `path`. Returns the parsed entries in file
-    /// order. Blank lines are skipped; any non-blank line that fails to
-    /// parse produces an `Err` naming the file and the 1-indexed line
-    /// number.
-    pub fn load(path: impl AsRef<Path>) -> Result<Vec<T>, std::io::Error> {
-        let path = path.as_ref();
-        let path_disp = path.display().to_string();
-        let file = File::open(path)?;
-        let mut entries = Vec::new();
-        for (lineno, line) in BufReader::new(file).lines().enumerate() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
+fn run_hook(hook: Option<&IoHook>) -> std::io::Result<()> {
+    hook.map_or(Ok(()), |hook| hook())
+}
+
+fn at_path(path: &Path, error: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// Distinguishes filesystem errors from malformed JSON body lines.
+pub(crate) enum TapeReadError {
+    Io(std::io::Error),
+    CorruptBody {
+        line: u64,
+        #[cfg_attr(
+            all(feature = "script", not(test)),
+            expect(dead_code, reason = "read by test read_tape helper")
+        )]
+        source: serde_json::Error,
+    },
+}
+
+/// One open NDJSON recording, read line by line so the first line can be
+/// checked before the rest is decoded from the same open file.
+pub(crate) struct TapeReader {
+    path: PathBuf,
+    reader: BufReader<File>,
+    line_number: u64,
+}
+
+impl TapeReader {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path).map_err(|error| at_path(path, &error))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            reader: BufReader::new(file),
+            line_number: 0,
+        })
+    }
+
+    /// The next non-blank raw line and whether it ended with `\n`.
+    pub(crate) fn next_raw(&mut self) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = self
+                .reader
+                .read_until(b'\n', &mut line)
+                .map_err(|error| at_path(&self.path, &error))?;
+            if read == 0 {
+                return Ok(None);
             }
-            let entry: T = serde_json::from_str(&line)
-                .map_err(|e| std::io::Error::other(format!("{path_disp}:{}: {e}", lineno + 1)))?;
-            entries.push(entry);
+            self.line_number += 1;
+            if !line.trim_ascii().is_empty() {
+                let terminated = line.ends_with(b"\n");
+                return Ok(Some((line, terminated)));
+            }
         }
-        Ok(entries)
     }
+
+    /// Decode the remaining lines; a malformed final line without `\n` is dropped and reported.
+    /// Any other malformed line is an error naming the line number.
+    pub(crate) fn decode_rest<T: DeserializeOwned>(
+        mut self,
+    ) -> Result<(Vec<T>, bool), TapeReadError> {
+        let mut entries = Vec::new();
+        while let Some((line, terminated)) = self.next_raw().map_err(TapeReadError::Io)? {
+            match serde_json::from_slice(&line) {
+                Ok(entry) => entries.push(entry),
+                Err(_) if !terminated => {
+                    tracing::warn!(
+                        file.path = %self.path.display(),
+                        line = self.line_number,
+                        "skipping truncated final tape line",
+                    );
+                    #[cfg(all(test, unix, feature = "script"))]
+                    let _ = REPLAY_LOAD_PROBE
+                        .try_with(|probe| probe(ReplayLoadCheckpoint::CrashTail(self.line_number)));
+                    return Ok((entries, true));
+                },
+                Err(source) => {
+                    return Err(TapeReadError::CorruptBody {
+                        line: self.line_number,
+                        source,
+                    });
+                },
+            }
+        }
+        Ok((entries, false))
+    }
+}
+
+/// Load every NDJSON record of `path`, dropping a torn final line.
+#[cfg(test)]
+pub(crate) fn read_tape<T: DeserializeOwned>(path: impl AsRef<Path>) -> std::io::Result<Vec<T>> {
+    let path = path.as_ref();
+    let (entries, _) = TapeReader::open(path)?
+        .decode_rest()
+        .map_err(|err| match err {
+            TapeReadError::Io(source) => source,
+            TapeReadError::CorruptBody { line, source } => {
+                std::io::Error::other(format!("{}:{line}: {source}", path.display()))
+            },
+        })?;
+    Ok(entries)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use serde::{Deserialize, Serialize};
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct Entry {
-        key: String,
-        value: u32,
-    }
-
-    fn tmp_path(dir: &TempDir) -> PathBuf {
-        dir.path().join("tape.ndjson")
-    }
-
-    #[test]
-    fn round_trip_preserves_order() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_path(&dir);
-
-        let entries = vec![
-            Entry {
-                key: "a".into(),
-                value: 1,
-            },
-            Entry {
-                key: "b".into(),
-                value: 2,
-            },
-            Entry {
-                key: "c".into(),
-                value: 3,
-            },
-        ];
-
-        let mut writer = TapeWriter::create(&path).unwrap();
-        for e in &entries {
-            writer.write(e).unwrap();
-        }
-        writer.flush().unwrap();
-
-        let loaded: Vec<Entry> = TapeReader::load(&path).unwrap();
-        assert_eq!(loaded, entries);
-    }
-
-    #[test]
-    fn create_fails_when_file_exists() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_path(&dir);
-        // Pre-create the file so the second open must fail.
-        std::fs::write(&path, b"").unwrap();
-
-        let err = TapeWriter::<Entry>::create(&path).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn create_sets_mode_0o600() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let path = tmp_path(&dir);
-        let mut w = TapeWriter::<Entry>::create(&path).unwrap();
-        w.flush().unwrap();
-        let perm = std::fs::metadata(&path).unwrap().permissions();
-        assert_eq!(
-            perm.mode() & 0o777,
-            0o600,
-            "tape file must not be world-readable"
-        );
-    }
-
-    #[test]
-    fn load_skips_blank_lines() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_path(&dir);
-        let line = serde_json::to_string(&Entry {
-            key: "x".into(),
-            value: 7,
-        })
-        .unwrap();
-        std::fs::write(&path, format!("{line}\n\n{line}\n")).unwrap();
-
-        let loaded: Vec<Entry> = TapeReader::load(&path).unwrap();
-        assert_eq!(loaded.len(), 2);
-    }
-
-    #[test]
-    fn load_reports_path_and_lineno_on_corrupt_entry() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_path(&dir);
-        let good = serde_json::to_string(&Entry {
-            key: "ok".into(),
-            value: 0,
-        })
-        .unwrap();
-        std::fs::write(&path, format!("{good}\nnot-json\n")).unwrap();
-
-        let err = TapeReader::<Entry>::load(&path).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains(path.display().to_string().as_str()),
-            "error should name the tape file: {msg}"
-        );
-        assert!(
-            msg.contains(":2:"),
-            "error should include 1-indexed line number: {msg}"
-        );
-    }
-
-    #[test]
-    fn flush_on_empty_writer_succeeds() {
-        let dir = TempDir::new().unwrap();
-        let path = tmp_path(&dir);
-        let mut writer = TapeWriter::<Entry>::create(&path).unwrap();
-        writer.flush().unwrap();
-        let loaded: Vec<Entry> = TapeReader::load(&path).unwrap();
-        assert!(loaded.is_empty());
-    }
-
-    #[test]
-    fn write_surfaces_serialize_failure_with_named_error() {
-        // Regression for the `serde_json::to_string -> map_err` branch in
-        // `write`. A type that always fails to serialize must surface as a
-        // `std::io::Error` whose payload mentions "tape serialize failed", so
-        // operators see the failure cause rather than a bare `Other` kind.
-        struct FailSer;
-        impl Serialize for FailSer {
-            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("deliberate failure"))
-            }
-        }
-
-        let dir = TempDir::new().unwrap();
-        let path = tmp_path(&dir);
-        let mut writer = TapeWriter::<FailSer>::create(&path).unwrap();
-        let err = writer
-            .write(&FailSer)
-            .expect_err("serialize failure must propagate as io::Error");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("tape serialize failed"),
-            "error must name the wrapping context, got {msg:?}",
-        );
-    }
-}
+mod tests;
